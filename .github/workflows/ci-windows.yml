@@ -80,6 +80,10 @@ jobs:
           BUBIBOY_EXPECT_NATIVE_AUDIO: "1"
         run: dotnet test BubiBoy.slnx --no-build
 
+      # NativeAOT (enabled in BubiBoy.App.fsproj) does not embed native
+      # libraries into the executable, so the whole publish directory
+      # (BubiBoy.exe plus SkiaSharp/HarfBuzzSharp/miniaudio/rcheevos DLLs)
+      # is packaged as a zip instead of shipping a single-file exe.
       - name: Publish app
         run: >
           dotnet publish src/BubiBoy.App/BubiBoy.App.fsproj
@@ -87,8 +91,6 @@ jobs:
           -r ${{ matrix.rid }}
           --no-restore
           --self-contained true
-          -p:PublishSingleFile=true
-          -p:IncludeNativeLibrariesForSelfExtract=true
 
       - name: Prepare app artifact
         shell: bash
@@ -97,7 +99,11 @@ jobs:
 
           artifact_directory="artifacts/BubiBoy-${{ matrix.rid }}"
           mkdir -p "${artifact_directory}"
-          cp src/BubiBoy.App/bin/Release/net10.0/${{ matrix.rid }}/publish/BubiBoy.exe "${artifact_directory}/"
+          cp -a src/BubiBoy.App/bin/Release/net10.0/${{ matrix.rid }}/publish/. "${artifact_directory}/"
+          test -f "${artifact_directory}/BubiBoy.exe"
+          test -f "${artifact_directory}/libSkiaSharp.dll"
+          test -f "${artifact_directory}/bubi_miniaudio.dll"
+          test -f "${artifact_directory}/bubi_rcheevos.dll"
 
       - name: Upload app artifact
         uses: actions/upload-artifact@v7
@@ -108,18 +114,18 @@ jobs:
 
       - name: Package app for release
         if: ${{ github.event_name == 'release' && !env.ACT }}
-        shell: bash
+        shell: pwsh
         run: |
           set -euo pipefail
 
-          cp "artifacts/BubiBoy-${{ matrix.rid }}/BubiBoy.exe" "BubiBoy-${{ matrix.rid }}.exe"
+          Compress-Archive -Path "artifacts/BubiBoy-${{ matrix.rid }}/*" -DestinationPath "BubiBoy-${{ matrix.rid }}.zip" -Force
 
       - name: Upload to release
         if: ${{ github.event_name == 'release' && !env.ACT }}
         uses: svenstaro/upload-release-action@v2
         with:
           repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: BubiBoy-${{ matrix.rid }}.exe
-          asset_name: BubiBoy-${{ matrix.rid }}.exe
+          file: BubiBoy-${{ matrix.rid }}.zip
+          asset_name: BubiBoy-${{ matrix.rid }}.zip
           overwrite: true
           tag: ${{ github.ref_name }}
