@@ -40,8 +40,40 @@ module RomWorkflow =
 
     let private romFileName (rom: RomFile.LoadedRom) = Path.GetFileName rom.Path
 
+    // Interpolating a discriminated union makes F# format it through
+    // reflection (StructuredPrintf), which NativeAOT trimming breaks with a
+    // KeyNotFoundException. Format the cases explicitly instead.
+    let private formatCgbSupport support =
+        match support with
+        | Cartridge.DmgOnly -> "DmgOnly"
+        | Cartridge.CgbEnhanced -> "CgbEnhanced"
+        | Cartridge.CgbOnly -> "CgbOnly"
+
+    let private formatSgbSupport support =
+        match support with
+        | Cartridge.NoSgb -> "NoSgb"
+        | Cartridge.SgbEnhanced -> "SgbEnhanced"
+
+    let private formatCartridgeKind kind =
+        match kind with
+        | Cartridge.RomOnly -> "RomOnly"
+        | Cartridge.Mbc1 -> "Mbc1"
+        | Cartridge.Mbc1Ram -> "Mbc1Ram"
+        | Cartridge.Mbc1RamBattery -> "Mbc1RamBattery"
+        | Cartridge.Mbc2 -> "Mbc2"
+        | Cartridge.Mbc2Battery -> "Mbc2Battery"
+        | Cartridge.Mbc3TimerBattery -> "Mbc3TimerBattery"
+        | Cartridge.Mbc3TimerRamBattery -> "Mbc3TimerRamBattery"
+        | Cartridge.Mbc3 -> "Mbc3"
+        | Cartridge.Mbc3Ram -> "Mbc3Ram"
+        | Cartridge.Mbc3RamBattery -> "Mbc3RamBattery"
+        | Cartridge.Mbc5 -> "Mbc5"
+        | Cartridge.Mbc5Ram -> "Mbc5Ram"
+        | Cartridge.Mbc5RamBattery -> "Mbc5RamBattery"
+        | Cartridge.Unknown code -> $"Unknown {code}uy"
+
     let private formatHeaderDetails (header: Cartridge.CartridgeHeader) =
-        $"Title: {header.Title}\nCGB: {header.CgbSupport}\nSGB: {header.SgbSupport}\nCartridge: {header.CartridgeKind} (0x{header.CartridgeTypeCode:X2})\nROM: {HeaderDisplay.formatRomSize header.RomSizeCode} (0x{header.RomSizeCode:X2})\nRAM: {HeaderDisplay.formatRamSize header.RamSizeCode} (0x{header.RamSizeCode:X2})"
+        $"Title: {header.Title}\nCGB: {formatCgbSupport header.CgbSupport}\nSGB: {formatSgbSupport header.SgbSupport}\nCartridge: {formatCartridgeKind header.CartridgeKind} (0x{header.CartridgeTypeCode:X2})\nROM: {HeaderDisplay.formatRomSize header.RomSizeCode} (0x{header.RomSizeCode:X2})\nRAM: {HeaderDisplay.formatRamSize header.RamSizeCode} (0x{header.RamSizeCode:X2})"
 
     let saveRam (loadedRom: RomFile.LoadedRom option) (session: Emulator.Session option) =
         match loadedRom, session with

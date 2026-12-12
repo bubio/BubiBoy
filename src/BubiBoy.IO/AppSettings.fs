@@ -4,6 +4,7 @@ open System
 open System.Collections.Generic
 open System.IO
 open System.Runtime.InteropServices
+open System.Text
 open System.Text.Json
 
 module AppSettings =
@@ -110,7 +111,105 @@ module AppSettings =
           KeyboardMapping = defaultKeyboardMapping
           ControllerMapping = defaultControllerMapping }
 
-    let private jsonOptions = JsonSerializerOptions(WriteIndented = true)
+    // Manual JSON read/write: reflection-based JsonSerializer is disabled
+    // under NativeAOT, and F# cannot use the C# source generator directly.
+    let private parseSettingsFile (json: string) : SettingsFile =
+        use document = JsonDocument.Parse json
+        let root = document.RootElement
+
+        if root.ValueKind <> JsonValueKind.Object then
+            raise (InvalidDataException "Settings file is empty.")
+
+        let tryGet (name: string) =
+            match root.TryGetProperty name with
+            | true, value -> Some value
+            | _ -> None
+
+        let getInt name =
+            match tryGet name with
+            | Some value when value.ValueKind = JsonValueKind.Number -> value.GetInt32()
+            | _ -> 0
+
+        let getBool name =
+            match tryGet name with
+            | Some value -> value.ValueKind = JsonValueKind.True
+            | None -> false
+
+        let getString name =
+            match tryGet name with
+            | Some value when value.ValueKind = JsonValueKind.String -> value.GetString()
+            | _ -> null
+
+        let getStringArray name =
+            match tryGet name with
+            | Some value when value.ValueKind = JsonValueKind.Array ->
+                value.EnumerateArray()
+                |> Seq.map (fun item ->
+                    if item.ValueKind = JsonValueKind.String then
+                        item.GetString()
+                    else
+                        null)
+                |> Seq.toArray
+            | _ -> null
+
+        let getMapping name =
+            match tryGet name with
+            | Some value when value.ValueKind = JsonValueKind.Object ->
+                let mapping = Dictionary<string, string>()
+
+                for pair in value.EnumerateObject() do
+                    if pair.Value.ValueKind = JsonValueKind.String then
+                        mapping[pair.Name] <- pair.Value.GetString()
+
+                mapping
+            | _ -> null
+
+        { Version = getInt "Version"
+          VolumePercent = getInt "VolumePercent"
+          RecentRoms = getStringArray "RecentRoms"
+          Scale = getInt "Scale"
+          ShowFullScreenInfo = getBool "ShowFullScreenInfo"
+          VideoFilter = getString "VideoFilter"
+          BootRomSelection = getString "BootRomSelection"
+          RetroAchievementsEnabled = getBool "RetroAchievementsEnabled"
+          RetroAchievementsHardcore = getBool "RetroAchievementsHardcore"
+          RetroAchievementsUsername = getString "RetroAchievementsUsername"
+          KeyboardMapping = getMapping "KeyboardMapping"
+          ControllerMapping = getMapping "ControllerMapping" }
+
+    let private serializeSettingsFile (file: SettingsFile) : string =
+        use stream = new MemoryStream()
+        use writer = new Utf8JsonWriter(stream, JsonWriterOptions(Indented = true))
+        writer.WriteStartObject()
+        writer.WriteNumber("Version", file.Version)
+        writer.WriteNumber("VolumePercent", file.VolumePercent)
+        writer.WriteStartArray "RecentRoms"
+
+        for rom in file.RecentRoms do
+            writer.WriteStringValue rom
+
+        writer.WriteEndArray()
+        writer.WriteNumber("Scale", file.Scale)
+        writer.WriteBoolean("ShowFullScreenInfo", file.ShowFullScreenInfo)
+        writer.WriteString("VideoFilter", file.VideoFilter)
+        writer.WriteString("BootRomSelection", file.BootRomSelection)
+        writer.WriteBoolean("RetroAchievementsEnabled", file.RetroAchievementsEnabled)
+        writer.WriteBoolean("RetroAchievementsHardcore", file.RetroAchievementsHardcore)
+        writer.WriteString("RetroAchievementsUsername", file.RetroAchievementsUsername)
+
+        let writeMapping (name: string) (mapping: Dictionary<string, string>) =
+            writer.WriteStartObject name
+
+            for pair in mapping do
+                writer.WriteString(pair.Key, pair.Value)
+
+            writer.WriteEndObject()
+
+        writeMapping "KeyboardMapping" file.KeyboardMapping
+        writeMapping "ControllerMapping" file.ControllerMapping
+        writer.WriteEndObject()
+        writer.Flush()
+        Encoding.UTF8.GetString(stream.ToArray())
 
     let private protect action =
         try
@@ -287,7 +386,7 @@ module AppSettings =
         else
             protect (fun () ->
                 let file =
-                    JsonSerializer.Deserialize<SettingsFile>(File.ReadAllText path, jsonOptions)
+                    parseSettingsFile (File.ReadAllText path)
 
                 if isNull (box file) then
                     raise (InvalidDataException "Settings file is empty.")
@@ -401,7 +500,7 @@ module AppSettings =
                 if not (String.IsNullOrWhiteSpace directory) then
                     Directory.CreateDirectory directory |> ignore
 
-                File.WriteAllText(path, JsonSerializer.Serialize(file, jsonOptions)))
+                File.WriteAllText(path, serializeSettingsFile file))
 
     let rememberRom romPath settings =
         match normalizePath romPath with
