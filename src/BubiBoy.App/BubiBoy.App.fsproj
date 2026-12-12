@@ -37,6 +37,21 @@
     <ApplicationIcon>Assets\AppIcon.ico</ApplicationIcon>
   </PropertyGroup>
 
+  <!-- NativeAOT for distribution publishes on every platform. The Windows
+       workflow packages the whole publish directory as a zip because
+       NativeAOT does not embed native libraries (SkiaSharp, HarfBuzzSharp,
+       miniaudio, rcheevos) into the executable. PublishAot stays on for
+       the RID-less restore so the AOT packs are in the restore graph for
+       CI no-restore publish. -->
+  <PropertyGroup>
+    <PublishAot>true</PublishAot>
+    <!-- Keep the 65MB native debug symbols file out of the publish output;
+         packaging copies the whole publish directory. StripSymbols alone
+         does not remove the .dbg file on Linux. -->
+    <DebugType Condition="'$(Configuration)' == 'Release' and '$(RuntimeIdentifier)' != ''">none</DebugType>
+    <!-- IL2104/IL3053 come from FSharp.Core itself, not from app code. -->
+    <NoWarn>$(NoWarn);IL2104;IL3053</NoWarn>
+  </PropertyGroup>
   <ItemGroup>
     <Compile Include="AppFonts.fs" />
     <Compile Include="AppTheme.fs" />
@@ -116,6 +131,56 @@
     </PropertyGroup>
     <MakeDir Directories="$(MacOSBundleResourcesDir)" />
     <Copy SourceFiles="@(MacOSBundleIcon)" DestinationFolder="$(MacOSBundleResourcesDir)" />
+  </Target>
+
+  <!-- NativeAOT publish still runs the full Build target (.NET 11 and
+       earlier), which drops a complete self-contained managed deployment
+       (managed DLLs, runtime native libraries, deps/runtimeconfig) into
+       the output directory. On macOS PublishDir == OutputPath (the .app
+       bundle's Contents/MacOS), so that unused deployment would ship
+       alongside the AOT executable and roughly double the artifact.
+       Remove it after publish (and re-sign the bundle afterwards). The AOT executable
+       and the native libraries it loads (SkiaSharp, HarfBuzzSharp,
+       miniaudio, rcheevos) are kept; runtimes/ is left alone because the
+       macOS workflow copies native libraries there after publish. -->
+  <!-- After CopyNativeBinary/_CopyAotSymbols, not just Publish: those
+       AfterTargets=Publish targets copy the native executable (and any
+       .dSYM) out of OutputPath/native/ into PublishDir, so cleaning up
+       earlier would delete the executable before it is copied. -->
+  <Target Name="RemoveManagedDeploymentFromAotPublish" AfterTargets="CopyNativeBinary;_CopyAotSymbols" Condition="'$(PublishAot)' == 'true' and '$(PublishDir)' != ''">
+    <ItemGroup>
+      <!-- On Windows the native libraries are .dll too, so exclude the
+           ones the AOT executable loads at runtime. -->
+      <_ManagedDeploymentFiles Include="$(PublishDir)*.dll"
+          Exclude="$(PublishDir)libSkiaSharp.dll;$(PublishDir)libHarfBuzzSharp.dll;$(PublishDir)av_libglesv2.dll;$(PublishDir)bubi_miniaudio.dll;$(PublishDir)bubi_rcheevos.dll" />
+      <_ManagedDeploymentFiles Include="$(PublishDir)*.pdb" />
+      <_ManagedDeploymentFiles Include="$(PublishDir)*.xml" />
+      <_ManagedDeploymentFiles Include="$(PublishDir)*.deps.json" />
+      <_ManagedDeploymentFiles Include="$(PublishDir)*.runtimeconfig.json" />
+      <_ManagedDeploymentFiles Include="$(PublishDir)*.dbg" />
+      <_ManagedDeploymentFiles Include="$(PublishDir)createdump" />
+      <_ManagedDeploymentFiles Include="$(PublishDir)createdump.exe" />
+      <_ManagedDeploymentFiles Include="$(PublishDir)libcoreclr*" />
+      <_ManagedDeploymentFiles Include="$(PublishDir)libclrgc*" />
+      <_ManagedDeploymentFiles Include="$(PublishDir)libclrjit*" />
+      <_ManagedDeploymentFiles Include="$(PublishDir)libhostfxr*" />
+      <_ManagedDeploymentFiles Include="$(PublishDir)libhostpolicy*" />
+      <_ManagedDeploymentFiles Include="$(PublishDir)libmscor*" />
+      <_ManagedDeploymentFiles Include="$(PublishDir)libSystem.*" />
+      <_ManagedDeploymentFiles Include="$(PublishDir)*/*.resources.dll" />
+    </ItemGroup>
+    <Delete Files="@(_ManagedDeploymentFiles)" />
+    <!-- ilc stages its native executable under OutputPath/native/ before
+         copying it to PublishDir; with PublishDir == OutputPath that
+         staging copy would ship as a second 27MB executable. -->
+    <RemoveDir Directories="$(PublishDir)native" />
+    <!-- Native symbols bundle on Apple platforms (DebugType=none should
+         already prevent it; remove defensively so it never ships). -->
+    <RemoveDir Directories="$(PublishDir)$(TargetName).dSYM" />
+    <!-- Deleting files from the bundle invalidates the ad-hoc signature
+         applied by AdHocSignMacOSBundle, so sign again afterwards. -->
+    <Exec Condition="'$(UseMacOSBundle)' == 'true'"
+          Command="codesign --force --deep --sign - &quot;$([System.IO.Path]::GetFullPath('$(PublishDir)..\..'))&quot;" />
   </Target>
 
   <Target Name="AdHocSignMacOSBundle" AfterTargets="Publish" Condition="'$(UseMacOSBundle)' == 'true' and '$(PublishDir)' != ''">
