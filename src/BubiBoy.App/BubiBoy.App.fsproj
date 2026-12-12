@@ -37,6 +37,27 @@
     <ApplicationIcon>Assets\AppIcon.ico</ApplicationIcon>
   </PropertyGroup>
 
+  <!-- NativeAOT for distribution publishes. Windows is excluded for now: the
+       Windows workflow publishes a single-file exe and ships only that exe,
+       but NativeAOT does not embed native libraries (SkiaSharp, HarfBuzzSharp,
+       miniaudio, rcheevos) into the executable, so the artifact would be
+       missing DLLs. Enable Windows once the workflow packages the whole
+       publish directory. PublishAot stays on for the RID-less restore so
+       the AOT packs are in the restore graph for CI no-restore publish;
+       only an explicit win-* RID turns it off. -->
+  <PropertyGroup>
+    <PublishAot>true</PublishAot>
+    <!-- Keep the 65MB native debug symbols file out of the publish output;
+         packaging copies the whole publish directory. StripSymbols alone
+         does not remove the .dbg file on Linux. -->
+    <DebugType Condition="'$(Configuration)' == 'Release' and '$(RuntimeIdentifier)' != '' and !$([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('win-'))">none</DebugType>
+    <!-- IL2104/IL3053 come from FSharp.Core itself, not from app code. -->
+    <NoWarn>$(NoWarn);IL2104;IL3053</NoWarn>
+  </PropertyGroup>
+  <PropertyGroup Condition="$([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('win-'))">
+    <PublishAot>false</PublishAot>
+  </PropertyGroup>
+
   <ItemGroup>
     <Compile Include="AppFonts.fs" />
     <Compile Include="AppTheme.fs" />
