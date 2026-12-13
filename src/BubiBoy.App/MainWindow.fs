@@ -171,6 +171,7 @@ type MainWindow(?startupRomPath: string) as this =
                 250_000,
                 audioBufferTargetFrames,
                 audioBufferFallbackTargetFrames,
+                AudioHost.defaultFormat.SampleRate,
                 TimeProvider.System,
                 retroAchievements
             )

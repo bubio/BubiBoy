@@ -2,32 +2,63 @@ namespace BubiBoy.App
 
 open System
 
-type internal LatestFrameMailbox<'T>() =
+/// Bounded FIFO between the emulation thread and the display.
+///
+/// Frame production is paced by the audio buffer, which drains in device
+/// period chunks (about 10 ms on WASAPI shared mode), so frames are
+/// published at 10/20 ms intervals averaging the Game Boy frame period
+/// rather than evenly every 16.74 ms. A latest-only mailbox turns that
+/// quantization into visible frame skips on a 60 Hz display: two publishes
+/// inside one vsync interval overwrite the first frame, and the following
+/// interval repeats. Queueing a few frames and presenting the oldest lets
+/// the display consume every produced frame; the producer is paced by
+/// real-time audio at 59.73 Hz, slower than a 60 Hz display, so the queue
+/// stays near empty and only absorbs bursts. When full (display stalled),
+/// the oldest frame is dropped to bound latency.
+type internal BoundedFrameQueue<'T>(capacity: int) =
+    do
+        if capacity <= 0 then
+            invalidArg (nameof capacity) "Frame queue capacity must be positive."
+
     let gate = obj ()
-    let mutable pending: 'T option = None
-    let mutable overwrittenFrames = 0L
+    let queue = System.Collections.Generic.Queue<'T>(capacity)
+    let mutable droppedFrames = 0L
 
     member _.Publish(value: 'T) =
         lock gate (fun () ->
-            if pending.IsSome then
-                overwrittenFrames <- overwrittenFrames + 1L
+            if queue.Count = capacity then
+                queue.Dequeue() |> ignore
+                droppedFrames <- droppedFrames + 1L
 
-            pending <- Some value)
+            queue.Enqueue value)
 
     member _.Take() =
         lock gate (fun () ->
-            let value = pending
-            let pendingCount = if pending.IsSome then 1 else 0
-            pending <- None
-            value, pendingCount, overwrittenFrames)
+            let value = if queue.Count > 0 then Some(queue.Dequeue()) else None
+            value, queue.Count, droppedFrames)
 
     member _.Clear() =
         lock gate (fun () ->
-            pending <- None
-            overwrittenFrames <- 0L)
+            queue.Clear()
+            droppedFrames <- 0L)
 
     member _.Snapshot() =
-        lock gate (fun () -> (if pending.IsSome then 1 else 0), overwrittenFrames)
+        lock gate (fun () -> queue.Count, droppedFrames)
+
+module internal FramePacing =
+    /// How long the emulation thread can sleep before the audio buffer is
+    /// expected to drain below the target and another frame is needed.
+    /// Sleeping for the computed drain time instead of polling every
+    /// millisecond keeps wakeups near the frame rate; the multi-frame
+    /// audio target absorbs sleep overshoot (coarse Windows timer
+    /// resolution) without underrunning.
+    let waitMilliseconds (bufferedFrames: int) (targetFrames: int) (sampleRate: int) =
+        if sampleRate <= 0 || bufferedFrames < targetFrames then
+            1
+        else
+            let excessFrames = bufferedFrames - targetFrames + 1
+            let milliseconds = excessFrames * 1000 / sampleRate
+            min 16 (max 1 milliseconds)
 
 type internal AudioPacing(initialTargetFrames: int, fallbackTargetFrames: int, timeProvider: TimeProvider) =
     do

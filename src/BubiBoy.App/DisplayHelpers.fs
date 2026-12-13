@@ -124,13 +124,18 @@ module UserMessage =
 
 module FramebufferBitmap =
     let copyToBgraBytes (pixels: uint32[]) (bytes: byte[]) : unit =
-        for index in 0 .. pixels.Length - 1 do
-            let color = pixels[index]
-            let offset = index * 4
-            bytes[offset] <- byte (color &&& 0x000000FFu)
-            bytes[offset + 1] <- byte ((color >>> 8) &&& 0x000000FFu)
-            bytes[offset + 2] <- byte ((color >>> 16) &&& 0x000000FFu)
-            bytes[offset + 3] <- byte ((color >>> 24) &&& 0x000000FFu)
+        // Framebuffer pixels are packed ARGB (0xAARRGGBB), whose little-endian
+        // memory layout is exactly Bgra8888, so the conversion is a plain copy.
+        if BitConverter.IsLittleEndian then
+            Buffer.BlockCopy(pixels, 0, bytes, 0, pixels.Length * 4)
+        else
+            for index in 0 .. pixels.Length - 1 do
+                let color = pixels[index]
+                let offset = index * 4
+                bytes[offset] <- byte (color &&& 0x000000FFu)
+                bytes[offset + 1] <- byte ((color >>> 8) &&& 0x000000FFu)
+                bytes[offset + 2] <- byte ((color >>> 16) &&& 0x000000FFu)
+                bytes[offset + 3] <- byte ((color >>> 24) &&& 0x000000FFu)
 
     let writeBytesInto (bytes: byte[]) (bitmap: WriteableBitmap) : unit =
         use locked = bitmap.Lock()
