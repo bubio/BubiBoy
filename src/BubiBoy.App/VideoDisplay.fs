@@ -51,39 +51,58 @@ type internal VideoDisplay(initialFilter: AppSettings.VideoFilter) as this =
 
     let mutable selectedFilter = initialFilter
     let mutable disposed = false
+    // 0 = plain bitmap, 1 = LCD grid, 2 = LCD subpixel. Updated by Render
+    // from the actual display scale so PresentFrame only builds the variant
+    // that will be drawn instead of both every frame.
+    let mutable lcdVariant = 0
+    let mutable generatedVariant = -1
 
-    let adjustChannel value =
-        let normalized = float value / 255.0
-        let gammaAdjusted = Math.Pow(normalized, 0.94)
-        let contrasted = Math.Clamp((gammaAdjusted - 0.5) * 1.04 + 0.5, 0.0, 1.0)
-        byte (Math.Round(contrasted * 255.0))
+    // Channel adjustment is a pure byte -> byte function; precompute it once
+    // instead of calling Math.Pow per pixel per frame.
+    let adjustLut =
+        Array.init 256 (fun value ->
+            let normalized = float value / 255.0
+            let gammaAdjusted = Math.Pow(normalized, 0.94)
+            let contrasted = Math.Clamp((gammaAdjusted - 0.5) * 1.04 + 0.5, 0.0, 1.0)
+            byte (Math.Round(contrasted * 255.0)))
 
-    let scaleChannel value factor =
-        byte (Math.Clamp(Math.Round(float value * factor), 0.0, 255.0))
+    let makeScaleLut factor =
+        Array.init 256 (fun value -> byte (Math.Clamp(Math.Round(float value * factor), 0.0, 255.0)))
+
+    // The only scale factors the LCD variants use, as LUTs hoisted out of
+    // the pixel loops.
+    let lutFull = makeScaleLut 1.0
+    let lutDim = makeScaleLut 0.94
+    let lutBright = makeScaleLut 1.04
+    let lutSoft = makeScaleLut 0.96
+    let lutDimBright = makeScaleLut (0.94 * 1.04)
+    let lutDimSoft = makeScaleLut (0.94 * 0.96)
+
+    let adjustChannel value = adjustLut[int value]
 
     let writeLcdGridBytes () =
         for sourceY in 0 .. Hardware.ScreenHeight - 1 do
             for sourceX in 0 .. Hardware.ScreenWidth - 1 do
                 let sourceOffset = (sourceY * Hardware.ScreenWidth + sourceX) * 4
-                let blue = adjustChannel displayBytes[sourceOffset]
-                let green = adjustChannel displayBytes[sourceOffset + 1]
-                let red = adjustChannel displayBytes[sourceOffset + 2]
+                let blue = int (adjustChannel displayBytes[sourceOffset])
+                let green = int (adjustChannel displayBytes[sourceOffset + 1])
+                let red = int (adjustChannel displayBytes[sourceOffset + 2])
                 let alpha = displayBytes[sourceOffset + 3]
 
                 for pixelY in 0 .. LcdGridScale - 1 do
                     for pixelX in 0 .. LcdGridScale - 1 do
-                        let gridFactor =
+                        let lut =
                             if pixelX = LcdGridScale - 1 || pixelY = LcdGridScale - 1 then
-                                0.94
+                                lutDim
                             else
-                                1.0
+                                lutFull
 
                         let outputX = sourceX * LcdGridScale + pixelX
                         let outputY = sourceY * LcdGridScale + pixelY
                         let outputOffset = (outputY * lcdGridWidth + outputX) * 4
-                        lcdGridBytes[outputOffset] <- scaleChannel blue gridFactor
-                        lcdGridBytes[outputOffset + 1] <- scaleChannel green gridFactor
-                        lcdGridBytes[outputOffset + 2] <- scaleChannel red gridFactor
+                        lcdGridBytes[outputOffset] <- lut[blue]
+                        lcdGridBytes[outputOffset + 1] <- lut[green]
+                        lcdGridBytes[outputOffset + 2] <- lut[red]
                         lcdGridBytes[outputOffset + 3] <- alpha
 
         FramebufferBitmap.writeBytesInto lcdGridBytes lcdGridBitmap
@@ -92,31 +111,56 @@ type internal VideoDisplay(initialFilter: AppSettings.VideoFilter) as this =
         for sourceY in 0 .. Hardware.ScreenHeight - 1 do
             for sourceX in 0 .. Hardware.ScreenWidth - 1 do
                 let sourceOffset = (sourceY * Hardware.ScreenWidth + sourceX) * 4
-                let blue = adjustChannel displayBytes[sourceOffset]
-                let green = adjustChannel displayBytes[sourceOffset + 1]
-                let red = adjustChannel displayBytes[sourceOffset + 2]
+                let blue = int (adjustChannel displayBytes[sourceOffset])
+                let green = int (adjustChannel displayBytes[sourceOffset + 1])
+                let red = int (adjustChannel displayBytes[sourceOffset + 2])
                 let alpha = displayBytes[sourceOffset + 3]
 
                 for pixelY in 0 .. LcdSubpixelScale - 1 do
-                    let gridFactor = if pixelY = LcdSubpixelScale - 1 then 0.94 else 1.0
+                    let dimRow = pixelY = LcdSubpixelScale - 1
 
                     for pixelX in 0 .. LcdSubpixelScale - 1 do
-                        let redFactor = gridFactor * (if pixelX = 0 then 1.04 else 0.96)
-                        let greenFactor = gridFactor * (if pixelX = 1 then 1.04 else 0.96)
-                        let blueFactor = gridFactor * (if pixelX = 2 then 1.04 else 0.96)
+                        let redLut =
+                            if dimRow then
+                                if pixelX = 0 then lutDimBright else lutDimSoft
+                            elif pixelX = 0 then
+                                lutBright
+                            else
+                                lutSoft
+
+                        let greenLut =
+                            if dimRow then
+                                if pixelX = 1 then lutDimBright else lutDimSoft
+                            elif pixelX = 1 then
+                                lutBright
+                            else
+                                lutSoft
+
+                        let blueLut =
+                            if dimRow then
+                                if pixelX = 2 then lutDimBright else lutDimSoft
+                            elif pixelX = 2 then
+                                lutBright
+                            else
+                                lutSoft
+
                         let outputX = sourceX * LcdSubpixelScale + pixelX
                         let outputY = sourceY * LcdSubpixelScale + pixelY
                         let outputOffset = (outputY * lcdSubpixelWidth + outputX) * 4
-                        lcdSubpixelBytes[outputOffset] <- scaleChannel blue blueFactor
-                        lcdSubpixelBytes[outputOffset + 1] <- scaleChannel green greenFactor
-                        lcdSubpixelBytes[outputOffset + 2] <- scaleChannel red redFactor
+                        lcdSubpixelBytes[outputOffset] <- blueLut[blue]
+                        lcdSubpixelBytes[outputOffset + 1] <- greenLut[green]
+                        lcdSubpixelBytes[outputOffset + 2] <- redLut[red]
                         lcdSubpixelBytes[outputOffset + 3] <- alpha
 
         FramebufferBitmap.writeBytesInto lcdSubpixelBytes lcdSubpixelBitmap
 
     let writeLcdBytes () =
-        writeLcdGridBytes ()
-        writeLcdSubpixelBytes ()
+        match lcdVariant with
+        | 1 -> writeLcdGridBytes ()
+        | 2 -> writeLcdSubpixelBytes ()
+        | _ -> ()
+
+        generatedVariant <- lcdVariant
 
     let destinationRect () =
         let width = this.Bounds.Width
@@ -175,6 +219,14 @@ type internal VideoDisplay(initialFilter: AppSettings.VideoFilter) as this =
             match selectedFilter with
             | AppSettings.Lcd ->
                 let displayScale = destination.Width / float Hardware.ScreenWidth
+
+                lcdVariant <-
+                    if displayScale <= 1.0 then 0
+                    elif displayScale < float LcdSubpixelScale then 1
+                    else 2
+
+                if generatedVariant <> lcdVariant then
+                    writeLcdBytes ()
 
                 if displayScale <= 1.0 then
                     drawBitmap

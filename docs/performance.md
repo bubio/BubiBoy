@@ -291,3 +291,49 @@ The remaining per-step allocation is essentially the shrunken `Bus.Memory`
 working copy. Removing it would mutate the caller's bus value, which the
 notes above reject; deferred Timer/LCD synchronization is the next lever if
 more throughput is needed.
+
+## Frame queue and pacing (2026-12-13)
+
+After the allocation slices, real games still skipped frames frequently on
+a 60 Hz laptop panel while audio never underran. The cause was presentation
+timing, not emulation throughput:
+
+- Frame production is paced by the audio buffer (target: 4 video frames of
+  audio). The device drains that buffer in period chunks (about 10 ms on
+  WASAPI shared mode), so the emulation thread publishes frames at 10/20 ms
+  intervals averaging the 16.74 ms Game Boy period, not evenly.
+- The display took frames from a latest-only mailbox at vsync. Two publishes
+  inside one vsync interval overwrote the first frame (visible skip), and
+  the next interval repeated. A discrete-time simulation of this loop
+  (10 ms audio period, 60 Hz vsync) produced roughly 460-720 overwritten
+  frames per minute depending on sleep granularity, matching the symptom;
+  a high-refresh display or a smaller audio period hides it, which is why
+  it was machine-dependent.
+- The display path itself was already cheap with the filter off: reused
+  `WriteableBitmap`, one 160x144 conversion. The conversion is now a
+  `Buffer.BlockCopy` (packed ARGB is Bgra8888 in little-endian memory),
+  measured 69.7 us -> 2.8 us per frame on the VM harness. The LCD filter,
+  when on, generated both grid and subpixel variants every frame with
+  `Math.Pow` per channel (~9.8 ms/frame on the VM); it now builds only the
+  variant the current display scale draws, with byte LUTs instead of Pow
+  (grid ~2.4 ms, subpixel ~5.3 ms on the same harness, before hoisting the
+  scale LUTs out of the pixel loops).
+
+Changes:
+
+- `LatestFrameMailbox` replaced by `BoundedFrameQueue` (capacity 4,
+  matching the audio target depth). The display presents the oldest queued
+  frame; the producer is paced by real-time audio at 59.73 Hz, slower than
+  a 60 Hz display, so the queue stays near empty and only absorbs publish
+  bursts. When full (display stalled) the oldest frame is dropped to bound
+  latency. The same simulation with the queue drops ~1 frame/minute and
+  repeats ~15/minute (the 59.73 vs 60 Hz beat), instead of hundreds of
+  skips. Added latency is under one frame in steady state.
+- The emulation thread no longer polls `Thread.Sleep 1` while waiting for
+  the audio buffer to drain; it sleeps for the computed drain time
+  (`FramePacing.waitMilliseconds`, capped at 16 ms). The 4-frame audio
+  target absorbs sleep overshoot from coarse Windows timer resolution.
+  Idle waits (no session / audio stopped) sleep 10 ms instead of 1 ms.
+
+Real-device verification (60 Hz panel, filter off and on) is still needed;
+the VM cannot measure Avalonia presentation or WASAPI period behavior.
