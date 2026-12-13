@@ -194,3 +194,51 @@ Measured and rejected in the same pass: `[<Struct>]` on the MBC state records
 and `MbcState` union. MBC5 bank-switch writes went from 288 B to 296 B
 allocated with no time win, because the wider struct is copied inside every
 `CartridgeImage`/`Bus.Memory` replacement.
+
+## Instruction-loop and machine-cycle allocation removal (2026-12-13)
+
+The dominant cost was not the instruction dispatch but per-machine-cycle
+device advancement. `Timer.tickCore` compared `ReloadDelay = Some 1` inside
+its per-cycle loop, constructing an option value on every cycle: 96 B
+allocated per machine cycle, about 1.7 MB per frame. It now collapses the
+span (at most 4 cycles from the bus; the selected divider bit's period is at
+least 16) into direct arithmetic: the falling-edge offset, reload
+completion, and overflow are computed without iterating, preserving the
+exact cycle TIMA increments, reloads from TMA, and the timer interrupt is
+requested. Longer spans keep the per-cycle loop with the comparison written
+as a pattern match. Equivalence with the previous implementation was
+checked against a reference implementation over 200,000 randomized states
+(cycles 0-8, random divider/TIMA/TMA/TAC/reload delay), plus the Mooneye
+timer acceptance ROMs.
+
+Also in this pass:
+
+- `Lcd.tick` avoids integer division when the span crosses at most one
+  scanline boundary (the bus advances one machine cycle at a time).
+- The per-instruction `Cpu.Execution` context is reused per thread
+  (mirroring Video's thread-local render scratch) instead of allocated per
+  step. `Cpu.step` never re-enters itself and every field is reset per step.
+- `pendingInterrupt` reads IE/IF directly instead of through the full bus
+  dispatch and returns a struct tuple instead of an option/tuple.
+  `Emulator.step` reads LCDC directly instead of through `Bus.readByte`.
+- CPU helper tuples (`split16`, `inc8`/`dec8`, CB rotate/shift/swap,
+  stack push/pop, indexed-register write) and APU `tickWave`/`tickNoise`
+  return struct tuples instead of allocating reference tuples.
+- STAT status and interrupt signal are computed in one pass per machine
+  cycle; TMA/TAC are no longer written back unchanged.
+
+Measured on the CI-class VM (short job; allocation is the deterministic
+signal, timings are noisy and not comparable to the Apple M4 numbers above):
+
+| Benchmark | Before | After |
+| --- | ---: | ---: |
+| `Emulator.step` | 421 B | 216 B |
+| `Emulator.runFrame` | 5,159,555 B | 2,778,171 B |
+| `Timer.tick` 4 cycles | ~236 ns / 96 B | ~93 ns / 0 B |
+
+Focused workloads (NOP, WRAM-write, CALL/RET, CB `(HL)`) all measure
+216 B/step after this pass; the remainder is the per-instruction
+`Bus.Memory` working copy plus the public `Cpu.StepResult` record.
+Removing the working copy would mutate the caller's bus value, which the
+notes above reject; shrinking it (splitting cold fields out of
+`Bus.Memory`) or deferred Timer/LCD synchronization are the next levers.

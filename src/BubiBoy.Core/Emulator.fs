@@ -86,7 +86,7 @@ module Emulator =
                   Cpu = Cpu.powerOnState }))
 
     let private lcdEnabled (bus: Bus.Memory) =
-        Bus.readByte 0xFF40us bus &&& 0x80uy <> 0uy
+        Bus.rawIoByte 0x40 bus &&& 0x80uy <> 0uy
 
     let private shouldRenderScanline (beforeBus: Bus.Memory) (afterBus: Bus.Memory) =
         let beforeLcd = Bus.lcdState beforeBus

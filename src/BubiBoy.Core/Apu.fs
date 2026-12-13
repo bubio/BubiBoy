@@ -773,9 +773,9 @@ module Apu =
 
             2 * shifted - 15
 
-    let private tickWave cycles (io: byte[]) (channel: WaveChannel) : WaveChannel * int64 =
+    let private tickWave cycles (io: byte[]) (channel: WaveChannel) : struct (WaveChannel * int64) =
         if not channel.Enabled then
-            channel, 0L
+            struct (channel, 0L)
         else
             let mutable remaining = cycles
             let mutable timer = channel.Timer
@@ -798,14 +798,14 @@ module Apu =
                     timer <- waveTimer channel.Frequency
                     position <- (position + 1) &&& 0x1F
 
-            { channel with
-                Timer = timer
-                Position = position },
-            area
+            struct ({ channel with
+                        Timer = timer
+                        Position = position },
+                    area)
 
-    let private tickNoise cycles nr43 (channel: NoiseChannel) : NoiseChannel * int64 =
+    let private tickNoise cycles nr43 (channel: NoiseChannel) : struct (NoiseChannel * int64) =
         if not channel.Enabled then
-            channel, 0L
+            struct (channel, 0L)
         else
             let mutable remaining = cycles
             let mutable timer = channel.Timer
@@ -835,10 +835,10 @@ module Apu =
                     if widthMode then
                         lfsr <- (lfsr &&& ~~~0x0040us) ||| (feedback <<< 6)
 
-            { channel with
-                Timer = timer
-                Lfsr = lfsr },
-            area
+            struct ({ channel with
+                        Timer = timer
+                        Lfsr = lfsr },
+                    area)
 
     let private pulseOutput (channel: PulseChannel) =
         if not channel.Enabled || not channel.DacEnabled then
@@ -951,8 +951,8 @@ module Apu =
 
                 let chunk = min remaining cyclesUntilSample
                 let sequenced = FrameSequencer.advance chunk current
-                let wave, waveArea = tickWave chunk io sequenced.Wave
-                let noise, noiseArea = tickNoise chunk io[0x22] sequenced.Noise
+                let struct (wave, waveArea) = tickWave chunk io sequenced.Wave
+                let struct (noise, noiseArea) = tickNoise chunk io[0x22] sequenced.Noise
                 let sampleCycles = sequenced.SampleCycles + int64 chunk * int64 SampleRate
 
                 current <-

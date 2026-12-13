@@ -405,6 +405,8 @@ module Bus =
 
     let internal lcdState memory = memory.Lcd
 
+    let internal interruptEnable memory = memory.InterruptEnable
+
     let internal rawIoByte index memory = memory.Io[index]
 
     let internal rawVramByte address memory =
@@ -558,11 +560,14 @@ module Bus =
 
             raw ||| coincidence ||| Lcd.modeBits lcd.Mode
 
-        let lcdStatusInterruptSignal (memory: Memory) (lcd: Lcd.State) =
+        // STAT register value and interrupt signal in one pass; the bus
+        // needs both on every machine cycle.
+        let lcdStatusAndSignal (memory: Memory) (lcd: Lcd.State) =
             let statRegister = memory.Io[0x41] &&& 0xF8uy
+            let coincidence = lcd.Line = memory.Io[0x45]
 
-            let coincidenceSelected =
-                statRegister &&& 0x40uy <> 0uy && lcd.Line = memory.Io[0x45]
+            let status =
+                statRegister ||| (if coincidence then 0x04uy else 0uy) ||| Lcd.modeBits lcd.Mode
 
             let modeSelected =
                 match lcd.Mode with
@@ -571,7 +576,8 @@ module Bus =
                 | Lcd.OamSearch -> statRegister &&& 0x20uy <> 0uy
                 | Lcd.Transfer -> false
 
-            coincidenceSelected || modeSelected
+            let signal = (statRegister &&& 0x40uy <> 0uy && coincidence) || modeSelected
+            struct (status, signal)
 
         let writeApu address value memory =
             let wasApuPowered = memory.Io[0x26] &&& 0x80uy <> 0uy
@@ -989,21 +995,18 @@ module Bus =
             else
                 timerResult.Registers.InterruptFlags
 
-        let statSignal =
-            if isLcdEnabled then
-                IoRegisters.lcdStatusInterruptSignal memory lcd
-            else
-                false
+        let struct (lcdStatus, statSignalRaw) = IoRegisters.lcdStatusAndSignal memory lcd
+        let statSignal = isLcdEnabled && statSignalRaw
 
         if statSignal && not memory.Lcd.StatSignal then
             interruptFlags <- Interrupt.request Interrupt.LcdStatBit interruptFlags
 
         memory.Io[0x04] <- timerResult.Registers.Div
         memory.Io[0x05] <- timerResult.Registers.Tima
-        memory.Io[0x06] <- timerResult.Registers.Tma
-        memory.Io[0x07] <- timerResult.Registers.Tac
+        // TMA/TAC are inputs to the timer tick and unchanged by it, so they
+        // are not written back.
         memory.Io[0x0F] <- interruptFlags
-        memory.Io[0x41] <- IoRegisters.lcdStatus memory lcd
+        memory.Io[0x41] <- lcdStatus
         memory.Io[0x44] <- lcd.Line
 
         let previousLcdMode = memory.Lcd.Mode
@@ -1024,17 +1027,17 @@ module Bus =
             memory.HdmaRemaining <- remaining
             memory.HdmaActive <- remaining > 0
 
-        memory
+        hardwareCycles
 
     let internal beginCpuStep memory = { memory with Timer = memory.Timer }
 
     let internal tickCpuMachineCycle memory =
-        advanceCpuClockedDevices 4 memory |> ignore
+        let hardwareCycles = advanceCpuClockedDevices 4 memory
 
         if memory.Io[0x26] &&& 0x80uy = 0uy then
             memory.PendingApuCycles <- 0
         else
-            memory.PendingApuCycles <- memory.PendingApuCycles + hardwareCyclesForCpuCycles 4 memory
+            memory.PendingApuCycles <- memory.PendingApuCycles + hardwareCycles
 
     /// Advances all bus-owned hardware by the specified CPU cycles.
     let tick cycles memory =

@@ -62,12 +62,26 @@ module Lcd =
     /// Advances LCD timing by the specified number of hardware cycles.
     let tick cycles state =
         let totalDots = state.DotCounter + cycles
-        let advancedLines = totalDots / CyclesPerLine
-        let dotCounter = totalDots % CyclesPerLine
-        let line = (int state.Line + advancedLines) % LinesPerFrame
-        let line = byte line
 
-        { Line = line
+        // The bus advances the LCD one machine cycle at a time, so the
+        // common cases cross at most one scanline boundary. Avoid integer
+        // division for those; longer spans keep the general formula.
+        let line, dotCounter =
+            if totalDots < CyclesPerLine then
+                int state.Line, totalDots
+            elif totalDots < 2 * CyclesPerLine then
+                let nextLine = int state.Line + 1
+
+                (if nextLine >= LinesPerFrame then
+                     nextLine - LinesPerFrame
+                 else
+                     nextLine),
+                totalDots - CyclesPerLine
+            else
+                let advancedLines = totalDots / CyclesPerLine
+                (int state.Line + advancedLines) % LinesPerFrame, totalDots % CyclesPerLine
+
+        { Line = byte line
           DotCounter = dotCounter
-          Mode = modeFor (int line) dotCounter
+          Mode = modeFor line dotCounter
           StatSignal = state.StatSignal }

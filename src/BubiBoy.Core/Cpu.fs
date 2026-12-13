@@ -128,7 +128,7 @@ module Cpu =
         let combineBytes high low = (uint16 high <<< 8) ||| uint16 low
 
         let split16 value =
-            byte (value >>> 8), byte (value &&& 0x00FFus)
+            struct (byte (value >>> 8), byte (value &&& 0x00FFus))
 
         let getHL registers = combineBytes registers.H registers.L
 
@@ -137,15 +137,15 @@ module Cpu =
         let getDE registers = combineBytes registers.D registers.E
 
         let setBC value registers =
-            let high, low = split16 value
+            let struct (high, low) = split16 value
             { registers with B = high; C = low }
 
         let setDE value registers =
-            let high, low = split16 value
+            let struct (high, low) = split16 value
             { registers with D = high; E = low }
 
         let setHL value registers =
-            let high, low = split16 value
+            let struct (high, low) = split16 value
             { registers with H = high; L = low }
 
     module private LoadStore =
@@ -157,44 +157,47 @@ module Cpu =
     module private Stack =
         let write16ToStack value sp bus =
             Machine.wait bus
-            let high, low = RegisterPairs.split16 value
+            let struct (high, low) = RegisterPairs.split16 value
             let spAfterHigh = sp - 1us
             let bus = Machine.writeByte spAfterHigh high bus
             let spAfterLow = spAfterHigh - 1us
             let bus = Machine.writeByte spAfterLow low bus
-            spAfterLow, bus
+            struct (spAfterLow, bus)
 
         let read16FromStack sp bus =
             let low = Machine.readByte sp bus
             let high = Machine.readByte (sp + 1us) bus
-            RegisterPairs.combineBytes high low, sp + 2us
+            struct (RegisterPairs.combineBytes high low, sp + 2us)
 
     module private InterruptHandling =
+        // Returns struct (hasPending, flag, vector). IE/IF are read directly
+        // instead of through the full bus dispatch, and the struct tuple
+        // avoids allocating an option/tuple on every instruction.
         let pendingInterrupt (bus: Execution) =
-            let enabled = Machine.peekByte 0xFFFFus bus
-            let flags = Machine.peekByte 0xFF0Fus bus
+            let enabled = Bus.interruptEnable bus.Bus
+            let flags = Bus.rawIoByte 0x0F bus.Bus &&& 0x1Fuy
             let pending = enabled &&& flags
 
             if pending &&& Interrupt.VBlankBit <> 0uy then
-                Some(Interrupt.VBlankBit, 0x0040us)
+                struct (true, Interrupt.VBlankBit, 0x0040us)
             elif pending &&& Interrupt.LcdStatBit <> 0uy then
-                Some(Interrupt.LcdStatBit, 0x0048us)
+                struct (true, Interrupt.LcdStatBit, 0x0048us)
             elif pending &&& Interrupt.TimerBit <> 0uy then
-                Some(Interrupt.TimerBit, 0x0050us)
+                struct (true, Interrupt.TimerBit, 0x0050us)
             elif pending &&& Interrupt.SerialBit <> 0uy then
-                Some(Interrupt.SerialBit, 0x0058us)
+                struct (true, Interrupt.SerialBit, 0x0058us)
             elif pending &&& Interrupt.JoypadBit <> 0uy then
-                Some(Interrupt.JoypadBit, 0x0060us)
+                struct (true, Interrupt.JoypadBit, 0x0060us)
             else
-                None
+                struct (false, 0uy, 0us)
 
         let serviceInterrupt flag vector cpu (bus: Execution) : Execution =
             let registers = cpu.Registers
             Machine.wait bus
             Machine.wait bus
-            let flags = Machine.peekByte 0xFF0Fus bus &&& ~~~flag
+            let flags = Bus.rawIoByte 0x0F bus.Bus &&& 0x1Fuy &&& ~~~flag
             bus.Bus <- Bus.writeByte 0xFF0Fus flags bus.Bus
-            let sp, bus = Stack.write16ToStack registers.PC registers.SP bus
+            let struct (sp, bus) = Stack.write16ToStack registers.PC registers.SP bus
 
             let nextCpu =
                 { cpu with
@@ -226,12 +229,12 @@ module Cpu =
         let dec8 value registers =
             let result = value - 1uy
             let halfCarry = value &&& 0x0Fuy = 0uy
-            result, setFlags (result = 0uy) true halfCarry (preserveCarry registers) registers
+            struct (result, setFlags (result = 0uy) true halfCarry (preserveCarry registers) registers)
 
         let inc8 value registers =
             let result = value + 1uy
             let halfCarry = value &&& 0x0Fuy = 0x0Fuy
-            result, setFlags (result = 0uy) false halfCarry (preserveCarry registers) registers
+            struct (result, setFlags (result = 0uy) false halfCarry (preserveCarry registers) registers)
 
         let compareA value registers =
             let a = registers.A
@@ -312,43 +315,43 @@ module Cpu =
         let srl8 value registers =
             let carry = value &&& 0x01uy <> 0uy
             let result = value >>> 1
-            result, setFlags (result = 0uy) false false carry registers
+            struct (result, setFlags (result = 0uy) false false carry registers)
 
         let sra8 value registers =
             let carry = value &&& 0x01uy <> 0uy
             let result = (value >>> 1) ||| (value &&& 0x80uy)
-            result, setFlags (result = 0uy) false false carry registers
+            struct (result, setFlags (result = 0uy) false false carry registers)
 
         let sla8 value registers =
             let carry = value &&& 0x80uy <> 0uy
             let result = value <<< 1
-            result, setFlags (result = 0uy) false false carry registers
+            struct (result, setFlags (result = 0uy) false false carry registers)
 
         let rr8 value registers =
             let carryIn = if registers.F &&& CarryFlag <> 0uy then 0x80uy else 0uy
             let carry = value &&& 0x01uy <> 0uy
             let result = (value >>> 1) ||| carryIn
-            result, setFlags (result = 0uy) false false carry registers
+            struct (result, setFlags (result = 0uy) false false carry registers)
 
         let rrc8 value registers =
             let carry = value &&& 0x01uy <> 0uy
             let result = (value >>> 1) ||| if carry then 0x80uy else 0uy
-            result, setFlags (result = 0uy) false false carry registers
+            struct (result, setFlags (result = 0uy) false false carry registers)
 
         let rlc8 value registers =
             let carry = value &&& 0x80uy <> 0uy
             let result = (value <<< 1) ||| if carry then 0x01uy else 0uy
-            result, setFlags (result = 0uy) false false carry registers
+            struct (result, setFlags (result = 0uy) false false carry registers)
 
         let rl8 value registers =
             let carryIn = if registers.F &&& CarryFlag <> 0uy then 0x01uy else 0uy
             let carry = value &&& 0x80uy <> 0uy
             let result = (value <<< 1) ||| carryIn
-            result, setFlags (result = 0uy) false false carry registers
+            struct (result, setFlags (result = 0uy) false false carry registers)
 
         let swap8 value registers =
             let result = (value >>> 4) ||| (value <<< 4)
-            result, setFlags (result = 0uy) false false false registers
+            struct (result, setFlags (result = 0uy) false false false registers)
 
         let bitTest bit value registers =
             let mask = 1uy <<< bit
@@ -370,14 +373,14 @@ module Cpu =
 
         let private writeIndexedRegister index value registers bus =
             match index with
-            | 0 -> { registers with B = value }, bus
-            | 1 -> { registers with C = value }, bus
-            | 2 -> { registers with D = value }, bus
-            | 3 -> { registers with E = value }, bus
-            | 4 -> { registers with H = value }, bus
-            | 5 -> { registers with L = value }, bus
-            | 6 -> registers, Machine.writeByte (getHL registers) value bus
-            | 7 -> { registers with A = value }, bus
+            | 0 -> struct ({ registers with B = value }, bus)
+            | 1 -> struct ({ registers with C = value }, bus)
+            | 2 -> struct ({ registers with D = value }, bus)
+            | 3 -> struct ({ registers with E = value }, bus)
+            | 4 -> struct ({ registers with H = value }, bus)
+            | 5 -> struct ({ registers with L = value }, bus)
+            | 6 -> struct (registers, Machine.writeByte (getHL registers) value bus)
+            | 7 -> struct ({ registers with A = value }, bus)
             | _ -> failwith $"Invalid register index: {index}"
 
         let stepGenericPrefixed prefixed cpu bus =
@@ -392,7 +395,7 @@ module Cpu =
 
             match group with
             | 0 ->
-                let value, nextRegisters =
+                let struct (value, nextRegisters) =
                     match operation with
                     | 0 -> rlc8 targetValue registers
                     | 1 -> rrc8 targetValue registers
@@ -404,7 +407,8 @@ module Cpu =
                     | 7 -> srl8 targetValue registers
                     | _ -> failwith $"Invalid CB rotate operation: {operation}"
 
-                let nextRegisters, bus = writeIndexedRegister target value nextRegisters bus
+                let struct (nextRegisters, bus) =
+                    writeIndexedRegister target value nextRegisters bus
 
                 let nextCpu =
                     { cpu with
@@ -425,7 +429,7 @@ module Cpu =
                 Machine.complete nextCpu (cycles 8 12) bus
             | 2 ->
                 let value = targetValue &&& ~~~(1uy <<< operation)
-                let nextRegisters, bus = writeIndexedRegister target value registers bus
+                let struct (nextRegisters, bus) = writeIndexedRegister target value registers bus
 
                 let nextCpu =
                     { cpu with
@@ -436,7 +440,7 @@ module Cpu =
                 Machine.complete nextCpu (cycles 8 16) bus
             | 3 ->
                 let value = targetValue ||| (1uy <<< operation)
-                let nextRegisters, bus = writeIndexedRegister target value registers bus
+                let struct (nextRegisters, bus) = writeIndexedRegister target value registers bus
 
                 let nextCpu =
                     { cpu with
@@ -484,8 +488,8 @@ module Cpu =
     /// Executes one instruction or interrupt service operation.
     let rec private stepCore cpu (bus: Execution) : Execution =
         match pendingInterrupt bus with
-        | Some(flag, vector) when cpu.InterruptsEnabled -> serviceInterrupt flag vector cpu bus
-        | Some _ when cpu.Halted -> stepCore { cpu with Halted = false } bus
+        | struct (true, flag, vector) when cpu.InterruptsEnabled -> serviceInterrupt flag vector cpu bus
+        | struct (true, _, _) when cpu.Halted -> stepCore { cpu with Halted = false } bus
         | _ when cpu.Halted -> Machine.complete cpu 4 bus
         | _ ->
             let registers = cpu.Registers
@@ -529,7 +533,7 @@ module Cpu =
 
                 Machine.complete nextCpu (8) bus
             | 0x04uy ->
-                let result, nextRegisters = inc8 registers.B registers
+                let struct (result, nextRegisters) = inc8 registers.B registers
 
                 let nextCpu =
                     { cpu with
@@ -540,7 +544,7 @@ module Cpu =
 
                 Machine.complete nextCpu (4) bus
             | 0x05uy ->
-                let result, nextRegisters = dec8 registers.B registers
+                let struct (result, nextRegisters) = dec8 registers.B registers
 
                 let nextCpu =
                     { cpu with
@@ -575,7 +579,7 @@ module Cpu =
                 Machine.complete nextCpu (4) bus
             | 0x08uy ->
                 let address = readImmediate16 bus (registers.PC + 1us)
-                let high, low = split16 registers.SP
+                let struct (high, low) = split16 registers.SP
 
                 let bus =
                     bus |> Machine.writeByte address low |> Machine.writeByte (address + 1us) high
@@ -588,7 +592,7 @@ module Cpu =
 
                 Machine.complete nextCpu (20) bus
             | 0x0Duy ->
-                let result, nextRegisters = dec8 registers.C registers
+                let struct (result, nextRegisters) = dec8 registers.C registers
 
                 let nextCpu =
                     { cpu with
@@ -632,7 +636,7 @@ module Cpu =
 
                 Machine.complete nextCpu (8) bus
             | 0x0Cuy ->
-                let result, nextRegisters = inc8 registers.C registers
+                let struct (result, nextRegisters) = inc8 registers.C registers
 
                 let nextCpu =
                     { cpu with
@@ -704,7 +708,7 @@ module Cpu =
 
                 Machine.complete nextCpu (8) bus
             | 0x14uy ->
-                let result, nextRegisters = inc8 registers.D registers
+                let struct (result, nextRegisters) = inc8 registers.D registers
 
                 let nextCpu =
                     { cpu with
@@ -739,7 +743,7 @@ module Cpu =
 
                 Machine.complete nextCpu (4) bus
             | 0x15uy ->
-                let result, nextRegisters = dec8 registers.D registers
+                let struct (result, nextRegisters) = dec8 registers.D registers
 
                 let nextCpu =
                     { cpu with
@@ -784,7 +788,7 @@ module Cpu =
 
                 Machine.complete nextCpu (4) bus
             | 0x1Duy ->
-                let result, nextRegisters = dec8 registers.E registers
+                let struct (result, nextRegisters) = dec8 registers.E registers
 
                 let nextCpu =
                     { cpu with
@@ -795,7 +799,7 @@ module Cpu =
 
                 Machine.complete nextCpu (4) bus
             | 0x1Cuy ->
-                let result, nextRegisters = inc8 registers.E registers
+                let struct (result, nextRegisters) = inc8 registers.E registers
 
                 let nextCpu =
                     { cpu with
@@ -935,7 +939,7 @@ module Cpu =
 
                 Machine.complete nextCpu (8) bus
             | 0x24uy ->
-                let result, nextRegisters = inc8 registers.H registers
+                let struct (result, nextRegisters) = inc8 registers.H registers
 
                 let nextCpu =
                     { cpu with
@@ -946,7 +950,7 @@ module Cpu =
 
                 Machine.complete nextCpu (4) bus
             | 0x25uy ->
-                let result, nextRegisters = dec8 registers.H registers
+                let struct (result, nextRegisters) = dec8 registers.H registers
 
                 let nextCpu =
                     { cpu with
@@ -981,7 +985,7 @@ module Cpu =
 
                 Machine.complete nextCpu (8) bus
             | 0x2Cuy ->
-                let result, nextRegisters = inc8 registers.L registers
+                let struct (result, nextRegisters) = inc8 registers.L registers
 
                 let nextCpu =
                     { cpu with
@@ -992,7 +996,7 @@ module Cpu =
 
                 Machine.complete nextCpu (4) bus
             | 0x2Duy ->
-                let result, nextRegisters = dec8 registers.L registers
+                let struct (result, nextRegisters) = dec8 registers.L registers
 
                 let nextCpu =
                     { cpu with
@@ -1120,7 +1124,7 @@ module Cpu =
             | 0x34uy ->
                 let address = getHL registers
                 let value = Machine.readByte address bus
-                let result, nextRegisters = inc8 value registers
+                let struct (result, nextRegisters) = inc8 value registers
                 let bus = Machine.writeByte address result bus
 
                 let nextCpu =
@@ -1144,7 +1148,7 @@ module Cpu =
             | 0x35uy ->
                 let address = getHL registers
                 let value = Machine.readByte address bus
-                let result, nextRegisters = dec8 value registers
+                let struct (result, nextRegisters) = dec8 value registers
                 let bus = Machine.writeByte address result bus
 
                 let nextCpu =
@@ -1199,7 +1203,7 @@ module Cpu =
 
                 Machine.complete nextCpu (8) bus
             | 0x3Duy ->
-                let result, nextRegisters = dec8 registers.A registers
+                let struct (result, nextRegisters) = dec8 registers.A registers
 
                 let nextCpu =
                     { cpu with
@@ -1210,7 +1214,7 @@ module Cpu =
 
                 Machine.complete nextCpu (4) bus
             | 0x3Cuy ->
-                let result, nextRegisters = inc8 registers.A registers
+                let struct (result, nextRegisters) = inc8 registers.A registers
 
                 let nextCpu =
                     { cpu with
@@ -2455,7 +2459,7 @@ module Cpu =
 
                 Machine.complete nextCpu (4) bus
             | 0xC1uy ->
-                let value, sp = read16FromStack registers.SP bus
+                let struct (value, sp) = read16FromStack registers.SP bus
                 let nextRegisters = registers |> setBC value
 
                 let nextCpu =
@@ -2469,7 +2473,7 @@ module Cpu =
             | 0xC0uy ->
                 if registers.F &&& ZeroFlag = 0uy then
                     Machine.wait bus
-                    let target, sp = read16FromStack registers.SP bus
+                    let struct (target, sp) = read16FromStack registers.SP bus
 
                     let nextCpu =
                         { cpu with
@@ -2514,7 +2518,7 @@ module Cpu =
 
                 if registers.F &&& ZeroFlag = 0uy then
                     let returnAddress = registers.PC + 3us
-                    let sp, bus = write16ToStack returnAddress registers.SP bus
+                    let struct (sp, bus) = write16ToStack returnAddress registers.SP bus
 
                     let nextCpu =
                         { cpu with
@@ -2530,7 +2534,7 @@ module Cpu =
 
                     Machine.complete nextCpu (12) bus
             | 0xC5uy ->
-                let sp, bus = write16ToStack (getBC registers) registers.SP bus
+                let struct (sp, bus) = write16ToStack (getBC registers) registers.SP bus
 
                 let nextCpu =
                     { cpu with
@@ -2552,7 +2556,7 @@ module Cpu =
 
                 Machine.complete nextCpu (8) bus
             | 0xC7uy ->
-                let sp, bus = write16ToStack (registers.PC + 1us) registers.SP bus
+                let struct (sp, bus) = write16ToStack (registers.PC + 1us) registers.SP bus
 
                 let nextCpu =
                     { cpu with
@@ -2563,7 +2567,7 @@ module Cpu =
 
                 Machine.complete nextCpu (16) bus
             | 0xCFuy ->
-                let sp, bus = write16ToStack (registers.PC + 1us) registers.SP bus
+                let struct (sp, bus) = write16ToStack (registers.PC + 1us) registers.SP bus
 
                 let nextCpu =
                     { cpu with
@@ -2585,7 +2589,7 @@ module Cpu =
 
                 Machine.complete nextCpu (8) bus
             | 0xC9uy ->
-                let target, sp = read16FromStack registers.SP bus
+                let struct (target, sp) = read16FromStack registers.SP bus
 
                 let nextCpu =
                     { cpu with
@@ -2595,7 +2599,7 @@ module Cpu =
             | 0xC8uy ->
                 if registers.F &&& ZeroFlag <> 0uy then
                     Machine.wait bus
-                    let target, sp = read16FromStack registers.SP bus
+                    let struct (target, sp) = read16FromStack registers.SP bus
 
                     let nextCpu =
                         { cpu with
@@ -2632,7 +2636,7 @@ module Cpu =
 
                 if registers.F &&& ZeroFlag <> 0uy then
                     let returnAddress = registers.PC + 3us
-                    let sp, bus = write16ToStack returnAddress registers.SP bus
+                    let struct (sp, bus) = write16ToStack returnAddress registers.SP bus
 
                     let nextCpu =
                         { cpu with
@@ -2648,7 +2652,7 @@ module Cpu =
 
                     Machine.complete nextCpu (12) bus
             | 0xD1uy ->
-                let value, sp = read16FromStack registers.SP bus
+                let struct (value, sp) = read16FromStack registers.SP bus
                 let nextRegisters = registers |> setDE value
 
                 let nextCpu =
@@ -2662,7 +2666,7 @@ module Cpu =
             | 0xD0uy ->
                 if registers.F &&& CarryFlag = 0uy then
                     Machine.wait bus
-                    let target, sp = read16FromStack registers.SP bus
+                    let struct (target, sp) = read16FromStack registers.SP bus
 
                     let nextCpu =
                         { cpu with
@@ -2680,7 +2684,7 @@ module Cpu =
             | 0xD8uy ->
                 if registers.F &&& CarryFlag <> 0uy then
                     Machine.wait bus
-                    let target, sp = read16FromStack registers.SP bus
+                    let struct (target, sp) = read16FromStack registers.SP bus
 
                     let nextCpu =
                         { cpu with
@@ -2707,7 +2711,7 @@ module Cpu =
 
                 Machine.complete nextCpu (8) bus
             | 0xD5uy ->
-                let sp, bus = write16ToStack (getDE registers) registers.SP bus
+                let struct (sp, bus) = write16ToStack (getDE registers) registers.SP bus
 
                 let nextCpu =
                     { cpu with
@@ -2729,7 +2733,7 @@ module Cpu =
 
                 Machine.complete nextCpu (8) bus
             | 0xD9uy ->
-                let target, sp = read16FromStack registers.SP bus
+                let struct (target, sp) = read16FromStack registers.SP bus
 
                 let nextCpu =
                     { cpu with
@@ -2760,7 +2764,7 @@ module Cpu =
 
                 if registers.F &&& CarryFlag = 0uy then
                     let returnAddress = registers.PC + 3us
-                    let sp, bus = write16ToStack returnAddress registers.SP bus
+                    let struct (sp, bus) = write16ToStack returnAddress registers.SP bus
 
                     let nextCpu =
                         { cpu with
@@ -2776,7 +2780,7 @@ module Cpu =
 
                     Machine.complete nextCpu (12) bus
             | 0xD7uy ->
-                let sp, bus = write16ToStack (registers.PC + 1us) registers.SP bus
+                let struct (sp, bus) = write16ToStack (registers.PC + 1us) registers.SP bus
 
                 let nextCpu =
                     { cpu with
@@ -2808,7 +2812,7 @@ module Cpu =
 
                 if registers.F &&& CarryFlag <> 0uy then
                     let returnAddress = registers.PC + 3us
-                    let sp, bus = write16ToStack returnAddress registers.SP bus
+                    let struct (sp, bus) = write16ToStack returnAddress registers.SP bus
 
                     let nextCpu =
                         { cpu with
@@ -2824,7 +2828,7 @@ module Cpu =
 
                     Machine.complete nextCpu (12) bus
             | 0xDFuy ->
-                let sp, bus = write16ToStack (registers.PC + 1us) registers.SP bus
+                let struct (sp, bus) = write16ToStack (registers.PC + 1us) registers.SP bus
 
                 let nextCpu =
                     { cpu with
@@ -2837,7 +2841,7 @@ module Cpu =
             | 0xCDuy ->
                 let target = readImmediate16 bus (registers.PC + 1us)
                 let returnAddress = registers.PC + 3us
-                let sp, bus = write16ToStack returnAddress registers.SP bus
+                let struct (sp, bus) = write16ToStack returnAddress registers.SP bus
 
                 let nextCpu =
                     { cpu with
@@ -2850,7 +2854,7 @@ module Cpu =
                 match prefixed with
                 | 0x0Euy ->
                     let address = getHL registers
-                    let value, nextRegisters = rrc8 (Machine.readByte address bus) registers
+                    let struct (value, nextRegisters) = rrc8 (Machine.readByte address bus) registers
                     let bus = Machine.writeByte address value bus
 
                     let nextCpu =
@@ -2861,7 +2865,7 @@ module Cpu =
 
                     Machine.complete nextCpu (16) bus
                 | 0x0Buy ->
-                    let value, nextRegisters = rrc8 registers.E registers
+                    let struct (value, nextRegisters) = rrc8 registers.E registers
 
                     let nextCpu =
                         { cpu with
@@ -2872,7 +2876,7 @@ module Cpu =
 
                     Machine.complete nextCpu (8) bus
                 | 0x18uy ->
-                    let value, nextRegisters = rr8 registers.B registers
+                    let struct (value, nextRegisters) = rr8 registers.B registers
 
                     let nextCpu =
                         { cpu with
@@ -2883,7 +2887,7 @@ module Cpu =
 
                     Machine.complete nextCpu (8) bus
                 | 0x19uy ->
-                    let value, nextRegisters = rr8 registers.C registers
+                    let struct (value, nextRegisters) = rr8 registers.C registers
 
                     let nextCpu =
                         { cpu with
@@ -2894,7 +2898,7 @@ module Cpu =
 
                     Machine.complete nextCpu (8) bus
                 | 0x1Auy ->
-                    let value, nextRegisters = rr8 registers.D registers
+                    let struct (value, nextRegisters) = rr8 registers.D registers
 
                     let nextCpu =
                         { cpu with
@@ -2905,7 +2909,7 @@ module Cpu =
 
                     Machine.complete nextCpu (8) bus
                 | 0x1Buy ->
-                    let value, nextRegisters = rr8 registers.E registers
+                    let struct (value, nextRegisters) = rr8 registers.E registers
 
                     let nextCpu =
                         { cpu with
@@ -2916,7 +2920,7 @@ module Cpu =
 
                     Machine.complete nextCpu (8) bus
                 | 0x1Cuy ->
-                    let value, nextRegisters = rr8 registers.H registers
+                    let struct (value, nextRegisters) = rr8 registers.H registers
 
                     let nextCpu =
                         { cpu with
@@ -2927,7 +2931,7 @@ module Cpu =
 
                     Machine.complete nextCpu (8) bus
                 | 0x1Duy ->
-                    let value, nextRegisters = rr8 registers.L registers
+                    let struct (value, nextRegisters) = rr8 registers.L registers
 
                     let nextCpu =
                         { cpu with
@@ -2938,7 +2942,7 @@ module Cpu =
 
                     Machine.complete nextCpu (8) bus
                 | 0x1Fuy ->
-                    let value, nextRegisters = rr8 registers.A registers
+                    let struct (value, nextRegisters) = rr8 registers.A registers
 
                     let nextCpu =
                         { cpu with
@@ -2949,7 +2953,7 @@ module Cpu =
 
                     Machine.complete nextCpu (8) bus
                 | 0x12uy ->
-                    let value, nextRegisters = rl8 registers.D registers
+                    let struct (value, nextRegisters) = rl8 registers.D registers
 
                     let nextCpu =
                         { cpu with
@@ -2960,7 +2964,7 @@ module Cpu =
 
                     Machine.complete nextCpu (8) bus
                 | 0x23uy ->
-                    let value, nextRegisters = sla8 registers.E registers
+                    let struct (value, nextRegisters) = sla8 registers.E registers
 
                     let nextCpu =
                         { cpu with
@@ -2971,7 +2975,7 @@ module Cpu =
 
                     Machine.complete nextCpu (8) bus
                 | 0x21uy ->
-                    let value, nextRegisters = sla8 registers.C registers
+                    let struct (value, nextRegisters) = sla8 registers.C registers
 
                     let nextCpu =
                         { cpu with
@@ -2982,7 +2986,7 @@ module Cpu =
 
                     Machine.complete nextCpu (8) bus
                 | 0x27uy ->
-                    let value, nextRegisters = sla8 registers.A registers
+                    let struct (value, nextRegisters) = sla8 registers.A registers
 
                     let nextCpu =
                         { cpu with
@@ -2993,7 +2997,7 @@ module Cpu =
 
                     Machine.complete nextCpu (8) bus
                 | 0x2Auy ->
-                    let value, nextRegisters = sra8 registers.D registers
+                    let struct (value, nextRegisters) = sra8 registers.D registers
 
                     let nextCpu =
                         { cpu with
@@ -3004,7 +3008,7 @@ module Cpu =
 
                     Machine.complete nextCpu (8) bus
                 | 0x33uy ->
-                    let value, nextRegisters = swap8 registers.E registers
+                    let struct (value, nextRegisters) = swap8 registers.E registers
 
                     let nextCpu =
                         { cpu with
@@ -3016,7 +3020,7 @@ module Cpu =
                     Machine.complete nextCpu (8) bus
                 | 0x36uy ->
                     let address = getHL registers
-                    let value, nextRegisters = swap8 (Machine.readByte address bus) registers
+                    let struct (value, nextRegisters) = swap8 (Machine.readByte address bus) registers
                     let bus = Machine.writeByte address value bus
 
                     let nextCpu =
@@ -3027,7 +3031,7 @@ module Cpu =
 
                     Machine.complete nextCpu (16) bus
                 | 0x37uy ->
-                    let value, nextRegisters = swap8 registers.A registers
+                    let struct (value, nextRegisters) = swap8 registers.A registers
 
                     let nextCpu =
                         { cpu with
@@ -3038,7 +3042,7 @@ module Cpu =
 
                     Machine.complete nextCpu (8) bus
                 | 0x38uy ->
-                    let value, nextRegisters = srl8 registers.B registers
+                    let struct (value, nextRegisters) = srl8 registers.B registers
 
                     let nextCpu =
                         { cpu with
@@ -3049,7 +3053,7 @@ module Cpu =
 
                     Machine.complete nextCpu (8) bus
                 | 0x39uy ->
-                    let value, nextRegisters = srl8 registers.C registers
+                    let struct (value, nextRegisters) = srl8 registers.C registers
 
                     let nextCpu =
                         { cpu with
@@ -3060,7 +3064,7 @@ module Cpu =
 
                     Machine.complete nextCpu (8) bus
                 | 0x3Auy ->
-                    let value, nextRegisters = srl8 registers.D registers
+                    let struct (value, nextRegisters) = srl8 registers.D registers
 
                     let nextCpu =
                         { cpu with
@@ -3071,7 +3075,7 @@ module Cpu =
 
                     Machine.complete nextCpu (8) bus
                 | 0x3Buy ->
-                    let value, nextRegisters = srl8 registers.E registers
+                    let struct (value, nextRegisters) = srl8 registers.E registers
 
                     let nextCpu =
                         { cpu with
@@ -3082,7 +3086,7 @@ module Cpu =
 
                     Machine.complete nextCpu (8) bus
                 | 0x3Cuy ->
-                    let value, nextRegisters = srl8 registers.H registers
+                    let struct (value, nextRegisters) = srl8 registers.H registers
 
                     let nextCpu =
                         { cpu with
@@ -3093,7 +3097,7 @@ module Cpu =
 
                     Machine.complete nextCpu (8) bus
                 | 0x3Duy ->
-                    let value, nextRegisters = srl8 registers.L registers
+                    let struct (value, nextRegisters) = srl8 registers.L registers
 
                     let nextCpu =
                         { cpu with
@@ -3104,7 +3108,7 @@ module Cpu =
 
                     Machine.complete nextCpu (8) bus
                 | 0x3Fuy ->
-                    let value, nextRegisters = srl8 registers.A registers
+                    let struct (value, nextRegisters) = srl8 registers.A registers
 
                     let nextCpu =
                         { cpu with
@@ -3627,7 +3631,7 @@ module Cpu =
 
                 Machine.complete nextCpu (8) bus
             | 0xE5uy ->
-                let sp, bus = write16ToStack (getHL registers) registers.SP bus
+                let struct (sp, bus) = write16ToStack (getHL registers) registers.SP bus
 
                 let nextCpu =
                     { cpu with
@@ -3638,7 +3642,7 @@ module Cpu =
 
                 Machine.complete nextCpu (16) bus
             | 0xE7uy ->
-                let sp, bus = write16ToStack (registers.PC + 1us) registers.SP bus
+                let struct (sp, bus) = write16ToStack (registers.PC + 1us) registers.SP bus
 
                 let nextCpu =
                     { cpu with
@@ -3669,7 +3673,7 @@ module Cpu =
 
                 Machine.complete nextCpu (16) bus
             | 0xE1uy ->
-                let value, sp = read16FromStack registers.SP bus
+                let struct (value, sp) = read16FromStack registers.SP bus
                 let nextRegisters = registers |> setHL value
 
                 let nextCpu =
@@ -3698,7 +3702,7 @@ module Cpu =
 
                 Machine.complete nextCpu (16) bus
             | 0xEFuy ->
-                let sp, bus = write16ToStack (registers.PC + 1us) registers.SP bus
+                let struct (sp, bus) = write16ToStack (registers.PC + 1us) registers.SP bus
 
                 let nextCpu =
                     { cpu with
@@ -3709,7 +3713,7 @@ module Cpu =
 
                 Machine.complete nextCpu (16) bus
             | 0xFFuy ->
-                let sp, bus = write16ToStack (registers.PC + 1us) registers.SP bus
+                let struct (sp, bus) = write16ToStack (registers.PC + 1us) registers.SP bus
 
                 let nextCpu =
                     { cpu with
@@ -3742,7 +3746,7 @@ module Cpu =
                 Machine.complete nextCpu (4) bus
             | 0xF5uy ->
                 let value = (uint16 registers.A <<< 8) ||| uint16 (registers.F &&& 0xF0uy)
-                let sp, bus = write16ToStack value registers.SP bus
+                let struct (sp, bus) = write16ToStack value registers.SP bus
 
                 let nextCpu =
                     { cpu with
@@ -3766,7 +3770,7 @@ module Cpu =
 
                 Machine.complete nextCpu (12) bus
             | 0xF1uy ->
-                let value, sp = read16FromStack registers.SP bus
+                let struct (value, sp) = read16FromStack registers.SP bus
                 let a = byte (value >>> 8)
                 let f = byte value &&& 0xF0uy
 
@@ -3804,7 +3808,7 @@ module Cpu =
 
                 Machine.complete nextCpu (8) bus
             | 0xF7uy ->
-                let sp, bus = write16ToStack (registers.PC + 1us) registers.SP bus
+                let struct (sp, bus) = write16ToStack (registers.PC + 1us) registers.SP bus
 
                 let nextCpu =
                     { cpu with
@@ -3877,13 +3881,25 @@ module Cpu =
                 Machine.complete nextCpu (8) bus
             | unsupported -> raise (UnsupportedOpcode(unsupported, registers.PC))
 
+    // The per-instruction execution context is reused per thread instead of
+    // allocated per step, mirroring Video's thread-local render scratch.
+    // Cpu.step never re-enters itself (stepCore recursion shares the same
+    // context), and every field is reset at the start of each step, so a
+    // step that raises UnsupportedOpcode leaves no observable state behind.
+    let private threadExecution =
+        new System.Threading.ThreadLocal<Execution>(fun () ->
+            { Cpu = initialState
+              Bus = Unchecked.defaultof<_>
+              Cycles = 0
+              ExpectedCycles = 0 })
+
     /// Executes one instruction or interrupt service operation.
     let step cpu bus : StepResult =
-        let execution: Execution =
-            { Cpu = cpu
-              Bus = Bus.beginCpuStep bus
-              Cycles = 0
-              ExpectedCycles = 0 }
+        let execution = threadExecution.Value
+        execution.Cpu <- cpu
+        execution.Bus <- Bus.beginCpuStep bus
+        execution.Cycles <- 0
+        execution.ExpectedCycles <- 0
 
         let enableAfterThisInstruction = cpu.EnableInterruptsAfterInstruction
         let result = stepCore cpu execution
@@ -3897,7 +3913,10 @@ module Cpu =
             else
                 result.Cpu
 
+        let resultBus = execution.Bus
+        execution.Bus <- Unchecked.defaultof<_>
+
         ({ Cpu = cpu
-           Bus = execution.Bus
+           Bus = resultBus
            Cycles = execution.Cycles }
         : StepResult)
