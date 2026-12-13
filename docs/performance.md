@@ -242,3 +242,52 @@ Focused workloads (NOP, WRAM-write, CALL/RET, CB `(HL)`) all measure
 Removing the working copy would mutate the caller's bus value, which the
 notes above reject; shrinking it (splitting cold fields out of
 `Bus.Memory`) or deferred Timer/LCD synchronization are the next levers.
+
+## Bus working-copy shrink, APU chunk locals, tile-unit PPU (2026-12-13)
+
+The remaining per-step allocation was the `Bus.Memory` working copy plus the
+public `Cpu.StepResult` record (216 B/step), and per-frame the APU copied its
+whole state (plus channel records) on every sample chunk (~800/frame).
+
+- `Cpu.stepValues` (internal) returns cpu/bus/cycles as a struct tuple; the
+  emulator frame loop uses it and no longer allocates `StepResult` per
+  instruction. Public `Cpu.step` is unchanged and wraps it. This does not
+  contradict the rejected `[<Struct>] StepResult` experiment: the record is
+  now constructed once in the wrapper, not in every opcode arm.
+- `Bus.Memory` cold fields (cartridge, mode, boot ROM, VRAM/WRAM/OAM/IO/HRAM
+  arrays, banks, palette RAM, speed flags, joypad) moved into a shared
+  private `ColdState` record. The per-instruction working copy now carries
+  only the hot fields (HDMA, Timer, LCD, APU, pending APU cycles, IE) plus
+  the cold reference. The tradeoff: replacing a cold field (MBC bank switch,
+  SRAM write, joypad, bank registers) now copies both records — MBC5 bank
+  switch writes measured 288 B -> 320 B, SRAM writes 168 B -> 200 B — in
+  exchange for shrinking every instruction's copy. Bank switches are orders
+  of magnitude rarer than instructions, so this is a clear net win.
+- `Apu.tick` keeps scalar state in locals across its sample-chunk loop and
+  materializes a `State` record only at frame-sequencer events and on
+  return. `mixSample` takes resolved channel outputs instead of option
+  overrides, and wave output units take an explicit position instead of a
+  copied channel record. PCM output is bit-identical (hash-checked over a
+  channels-on synthetic session).
+- PPU background/window rendering is tile-unit: tile index, attributes, and
+  bitplane bytes are fetched once per tile segment, and all BG/OBJ palette
+  colors are resolved once per scanline into scratch tables. Sprite rows
+  likewise fetch bitplane bytes once. Framebuffer output is bit-identical
+  (hash-checked over synthetic DMG and CGB scenes with window, scroll,
+  flips, and 40 sprites).
+
+Measured on the CI-class VM (short job / focused harness; allocation is the
+deterministic signal):
+
+| Benchmark | Before | After |
+| --- | ---: | ---: |
+| `Emulator.step` | 216 B | 80 B |
+| `Emulator.runFrame` | 2,778,171 B | 944,549 B |
+| APU overhead per frame (default session) | ~324 KB | ~35 KB |
+| `Video.renderFrame` DMG scene | ~0.60 ms | ~0.30 ms |
+| `Video.renderFrame` CGB scene | ~0.87 ms | ~0.37 ms |
+
+The remaining per-step allocation is essentially the shrunken `Bus.Memory`
+working copy. Removing it would mutate the caller's bus value, which the
+notes above reject; deferred Timer/LCD synchronization is the next lever if
+more throughput is needed.

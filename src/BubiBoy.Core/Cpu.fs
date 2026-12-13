@@ -3893,8 +3893,9 @@ module Cpu =
               Cycles = 0
               ExpectedCycles = 0 })
 
-    /// Executes one instruction or interrupt service operation.
-    let step cpu bus : StepResult =
+    /// Executes one instruction, returning cpu/bus/cycles without allocating
+    /// the public StepResult record. Used by the emulator frame loop.
+    let internal stepValues cpu bus : struct (State * Bus.Memory * int) =
         let execution = threadExecution.Value
         execution.Cpu <- cpu
         execution.Bus <- Bus.beginCpuStep bus
@@ -3916,7 +3917,12 @@ module Cpu =
         let resultBus = execution.Bus
         execution.Bus <- Unchecked.defaultof<_>
 
-        ({ Cpu = cpu
-           Bus = resultBus
-           Cycles = execution.Cycles }
-        : StepResult)
+        struct (cpu, resultBus, execution.Cycles)
+
+    /// Executes one instruction or interrupt service operation.
+    let step cpu bus : StepResult =
+        let struct (cpu, bus, cycles) = stepValues cpu bus
+
+        { Cpu = cpu
+          Bus = bus
+          Cycles = cycles }
