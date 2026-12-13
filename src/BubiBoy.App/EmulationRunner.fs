@@ -25,10 +25,14 @@ type EmulationRunner
         maxStepsPerFrame: int,
         audioBufferTargetFrames: int,
         audioBufferFallbackTargetFrames: int,
+        audioSampleRate: int,
         timeProvider: TimeProvider,
         retroAchievements: RaClient option
     ) =
-    let pendingFrame = LatestFrameMailbox<Emulator.FrameResult>()
+    // Capacity matches the audio buffer target depth: enough to absorb
+    // publish bursts from audio-period quantization without adding latency
+    // in steady state. See BoundedFrameQueue.
+    let pendingFrame = BoundedFrameQueue<Emulator.FrameResult>(4)
 
     let audioPacing =
         AudioPacing(audioBufferTargetFrames, audioBufferFallbackTargetFrames, timeProvider)
@@ -121,7 +125,7 @@ type EmulationRunner
                 (fun () ->
                     while not token.IsCancellationRequested do
                         match getSession () with
-                        | None -> Thread.Sleep 1
+                        | None -> Thread.Sleep 10
                         | Some session ->
                             let diagnostics = audioOutput.Diagnostics()
 
@@ -137,9 +141,14 @@ type EmulationRunner
                                         cts.Cancel()
                                         Dispatcher.UIThread.Post requestStop
                                 else
-                                    Thread.Sleep 1
+                                    Thread.Sleep(
+                                        FramePacing.waitMilliseconds
+                                            diagnostics.BufferedFrames
+                                            targetFrames
+                                            audioSampleRate
+                                    )
                             elif not token.IsCancellationRequested then
-                                Thread.Sleep 1
+                                Thread.Sleep 10
 
                             if token.IsCancellationRequested then
                                 token.ThrowIfCancellationRequested()),

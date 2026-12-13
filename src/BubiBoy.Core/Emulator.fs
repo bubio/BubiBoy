@@ -86,7 +86,7 @@ module Emulator =
                   Cpu = Cpu.powerOnState }))
 
     let private lcdEnabled (bus: Bus.Memory) =
-        Bus.readByte 0xFF40us bus &&& 0x80uy <> 0uy
+        Bus.rawIoByte 0x40 bus &&& 0x80uy <> 0uy
 
     let private shouldRenderScanline (beforeBus: Bus.Memory) (afterBus: Bus.Memory) =
         let beforeLcd = Bus.lcdState beforeBus
@@ -101,8 +101,7 @@ module Emulator =
     /// Executes one CPU instruction and advances attached hardware.
     let step session =
         let beforeBus = session.Bus
-        let result = Cpu.step session.Cpu session.Bus
-        let bus = result.Bus
+        let struct (cpu, bus, cycles) = Cpu.stepValues session.Cpu session.Bus
 
         let framebuffer =
             if shouldRenderScanline beforeBus bus then
@@ -111,12 +110,10 @@ module Emulator =
             else
                 session.Framebuffer
 
-        { Cpu = result.Cpu
+        { Cpu = cpu
           Bus = bus
           Framebuffer = framebuffer
-          TotalCycles =
-            session.TotalCycles
-            + int64 (Bus.hardwareCyclesForCpuCycles result.Cycles beforeBus)
+          TotalCycles = session.TotalCycles + int64 (Bus.hardwareCyclesForCpuCycles cycles beforeBus)
           Steps = session.Steps + 1 }
 
     /// Executes at most the specified number of CPU instructions.

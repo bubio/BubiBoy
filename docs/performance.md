@@ -194,3 +194,146 @@ Measured and rejected in the same pass: `[<Struct>]` on the MBC state records
 and `MbcState` union. MBC5 bank-switch writes went from 288 B to 296 B
 allocated with no time win, because the wider struct is copied inside every
 `CartridgeImage`/`Bus.Memory` replacement.
+
+## Instruction-loop and machine-cycle allocation removal (2026-12-13)
+
+The dominant cost was not the instruction dispatch but per-machine-cycle
+device advancement. `Timer.tickCore` compared `ReloadDelay = Some 1` inside
+its per-cycle loop, constructing an option value on every cycle: 96 B
+allocated per machine cycle, about 1.7 MB per frame. It now collapses the
+span (at most 4 cycles from the bus; the selected divider bit's period is at
+least 16) into direct arithmetic: the falling-edge offset, reload
+completion, and overflow are computed without iterating, preserving the
+exact cycle TIMA increments, reloads from TMA, and the timer interrupt is
+requested. Longer spans keep the per-cycle loop with the comparison written
+as a pattern match. Equivalence with the previous implementation was
+checked against a reference implementation over 200,000 randomized states
+(cycles 0-8, random divider/TIMA/TMA/TAC/reload delay), plus the Mooneye
+timer acceptance ROMs.
+
+Also in this pass:
+
+- `Lcd.tick` avoids integer division when the span crosses at most one
+  scanline boundary (the bus advances one machine cycle at a time).
+- The per-instruction `Cpu.Execution` context is reused per thread
+  (mirroring Video's thread-local render scratch) instead of allocated per
+  step. `Cpu.step` never re-enters itself and every field is reset per step.
+- `pendingInterrupt` reads IE/IF directly instead of through the full bus
+  dispatch and returns a struct tuple instead of an option/tuple.
+  `Emulator.step` reads LCDC directly instead of through `Bus.readByte`.
+- CPU helper tuples (`split16`, `inc8`/`dec8`, CB rotate/shift/swap,
+  stack push/pop, indexed-register write) and APU `tickWave`/`tickNoise`
+  return struct tuples instead of allocating reference tuples.
+- STAT status and interrupt signal are computed in one pass per machine
+  cycle; TMA/TAC are no longer written back unchanged.
+
+Measured on the CI-class VM (short job; allocation is the deterministic
+signal, timings are noisy and not comparable to the Apple M4 numbers above):
+
+| Benchmark | Before | After |
+| --- | ---: | ---: |
+| `Emulator.step` | 421 B | 216 B |
+| `Emulator.runFrame` | 5,159,555 B | 2,778,171 B |
+| `Timer.tick` 4 cycles | ~236 ns / 96 B | ~93 ns / 0 B |
+
+Focused workloads (NOP, WRAM-write, CALL/RET, CB `(HL)`) all measure
+216 B/step after this pass; the remainder is the per-instruction
+`Bus.Memory` working copy plus the public `Cpu.StepResult` record.
+Removing the working copy would mutate the caller's bus value, which the
+notes above reject; shrinking it (splitting cold fields out of
+`Bus.Memory`) or deferred Timer/LCD synchronization are the next levers.
+
+## Bus working-copy shrink, APU chunk locals, tile-unit PPU (2026-12-13)
+
+The remaining per-step allocation was the `Bus.Memory` working copy plus the
+public `Cpu.StepResult` record (216 B/step), and per-frame the APU copied its
+whole state (plus channel records) on every sample chunk (~800/frame).
+
+- `Cpu.stepValues` (internal) returns cpu/bus/cycles as a struct tuple; the
+  emulator frame loop uses it and no longer allocates `StepResult` per
+  instruction. Public `Cpu.step` is unchanged and wraps it. This does not
+  contradict the rejected `[<Struct>] StepResult` experiment: the record is
+  now constructed once in the wrapper, not in every opcode arm.
+- `Bus.Memory` cold fields (cartridge, mode, boot ROM, VRAM/WRAM/OAM/IO/HRAM
+  arrays, banks, palette RAM, speed flags, joypad) moved into a shared
+  private `ColdState` record. The per-instruction working copy now carries
+  only the hot fields (HDMA, Timer, LCD, APU, pending APU cycles, IE) plus
+  the cold reference. The tradeoff: replacing a cold field (MBC bank switch,
+  SRAM write, joypad, bank registers) now copies both records — MBC5 bank
+  switch writes measured 288 B -> 320 B, SRAM writes 168 B -> 200 B — in
+  exchange for shrinking every instruction's copy. Bank switches are orders
+  of magnitude rarer than instructions, so this is a clear net win.
+- `Apu.tick` keeps scalar state in locals across its sample-chunk loop and
+  materializes a `State` record only at frame-sequencer events and on
+  return. `mixSample` takes resolved channel outputs instead of option
+  overrides, and wave output units take an explicit position instead of a
+  copied channel record. PCM output is bit-identical (hash-checked over a
+  channels-on synthetic session).
+- PPU background/window rendering is tile-unit: tile index, attributes, and
+  bitplane bytes are fetched once per tile segment, and all BG/OBJ palette
+  colors are resolved once per scanline into scratch tables. Sprite rows
+  likewise fetch bitplane bytes once. Framebuffer output is bit-identical
+  (hash-checked over synthetic DMG and CGB scenes with window, scroll,
+  flips, and 40 sprites).
+
+Measured on the CI-class VM (short job / focused harness; allocation is the
+deterministic signal):
+
+| Benchmark | Before | After |
+| --- | ---: | ---: |
+| `Emulator.step` | 216 B | 80 B |
+| `Emulator.runFrame` | 2,778,171 B | 944,549 B |
+| APU overhead per frame (default session) | ~324 KB | ~35 KB |
+| `Video.renderFrame` DMG scene | ~0.60 ms | ~0.30 ms |
+| `Video.renderFrame` CGB scene | ~0.87 ms | ~0.37 ms |
+
+The remaining per-step allocation is essentially the shrunken `Bus.Memory`
+working copy. Removing it would mutate the caller's bus value, which the
+notes above reject; deferred Timer/LCD synchronization is the next lever if
+more throughput is needed.
+
+## Frame queue and pacing (2026-12-13)
+
+After the allocation slices, real games still skipped frames frequently on
+a 60 Hz laptop panel while audio never underran. The cause was presentation
+timing, not emulation throughput:
+
+- Frame production is paced by the audio buffer (target: 4 video frames of
+  audio). The device drains that buffer in period chunks (about 10 ms on
+  WASAPI shared mode), so the emulation thread publishes frames at 10/20 ms
+  intervals averaging the 16.74 ms Game Boy period, not evenly.
+- The display took frames from a latest-only mailbox at vsync. Two publishes
+  inside one vsync interval overwrote the first frame (visible skip), and
+  the next interval repeated. A discrete-time simulation of this loop
+  (10 ms audio period, 60 Hz vsync) produced roughly 460-720 overwritten
+  frames per minute depending on sleep granularity, matching the symptom;
+  a high-refresh display or a smaller audio period hides it, which is why
+  it was machine-dependent.
+- The display path itself was already cheap with the filter off: reused
+  `WriteableBitmap`, one 160x144 conversion. The conversion is now a
+  `Buffer.BlockCopy` (packed ARGB is Bgra8888 in little-endian memory),
+  measured 69.7 us -> 2.8 us per frame on the VM harness. The LCD filter,
+  when on, generated both grid and subpixel variants every frame with
+  `Math.Pow` per channel (~9.8 ms/frame on the VM); it now builds only the
+  variant the current display scale draws, with byte LUTs instead of Pow
+  (grid ~2.4 ms, subpixel ~5.3 ms on the same harness, before hoisting the
+  scale LUTs out of the pixel loops).
+
+Changes:
+
+- `LatestFrameMailbox` replaced by `BoundedFrameQueue` (capacity 4,
+  matching the audio target depth). The display presents the oldest queued
+  frame; the producer is paced by real-time audio at 59.73 Hz, slower than
+  a 60 Hz display, so the queue stays near empty and only absorbs publish
+  bursts. When full (display stalled) the oldest frame is dropped to bound
+  latency. The same simulation with the queue drops ~1 frame/minute and
+  repeats ~15/minute (the 59.73 vs 60 Hz beat), instead of hundreds of
+  skips. Added latency is under one frame in steady state.
+- The emulation thread no longer polls `Thread.Sleep 1` while waiting for
+  the audio buffer to drain; it sleeps for the computed drain time
+  (`FramePacing.waitMilliseconds`, capped at 16 ms). The 4-frame audio
+  target absorbs sleep overshoot from coarse Windows timer resolution.
+  Idle waits (no session / audio stopped) sleep 10 ms instead of 1 ms.
+
+Real-device verification (60 Hz panel, filter off and on) is still needed;
+the VM cannot measure Avalonia presentation or WASAPI period behavior.

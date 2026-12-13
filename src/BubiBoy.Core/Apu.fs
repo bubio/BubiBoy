@@ -753,14 +753,14 @@ module Apu =
                 Timer = timer
                 DutyStep = dutyStep }
 
-    let private waveOutputUnits (io: byte[]) (channel: WaveChannel) =
+    let private waveOutputUnitsAt (io: byte[]) (channel: WaveChannel) position =
         if not channel.Enabled || not channel.DacEnabled || channel.OutputLevel = 0 then
             0
         else
-            let sampleByte = io[0x30 + (channel.Position / 2)]
+            let sampleByte = io[0x30 + (position / 2)]
 
             let sample =
-                if channel.Position &&& 1 = 0 then
+                if position &&& 1 = 0 then
                     int (sampleByte >>> 4)
                 else
                     int (sampleByte &&& 0x0Fuy)
@@ -773,9 +773,9 @@ module Apu =
 
             2 * shifted - 15
 
-    let private tickWave cycles (io: byte[]) (channel: WaveChannel) : WaveChannel * int64 =
+    let private tickWave cycles (io: byte[]) (channel: WaveChannel) : struct (WaveChannel * int64) =
         if not channel.Enabled then
-            channel, 0L
+            struct (channel, 0L)
         else
             let mutable remaining = cycles
             let mutable timer = channel.Timer
@@ -785,12 +785,7 @@ module Apu =
             while remaining > 0 do
                 let span = min remaining timer
 
-                let current =
-                    { channel with
-                        Timer = timer
-                        Position = position }
-
-                area <- area + int64 (waveOutputUnits io current) * int64 span
+                area <- area + int64 (waveOutputUnitsAt io channel position) * int64 span
                 timer <- timer - span
                 remaining <- remaining - span
 
@@ -798,14 +793,14 @@ module Apu =
                     timer <- waveTimer channel.Frequency
                     position <- (position + 1) &&& 0x1F
 
-            { channel with
-                Timer = timer
-                Position = position },
-            area
+            struct ({ channel with
+                        Timer = timer
+                        Position = position },
+                    area)
 
-    let private tickNoise cycles nr43 (channel: NoiseChannel) : NoiseChannel * int64 =
+    let private tickNoise cycles nr43 (channel: NoiseChannel) : struct (NoiseChannel * int64) =
         if not channel.Enabled then
-            channel, 0L
+            struct (channel, 0L)
         else
             let mutable remaining = cycles
             let mutable timer = channel.Timer
@@ -835,10 +830,10 @@ module Apu =
                     if widthMode then
                         lfsr <- (lfsr &&& ~~~0x0040us) ||| (feedback <<< 6)
 
-            { channel with
-                Timer = timer
-                Lfsr = lfsr },
-            area
+            struct ({ channel with
+                        Timer = timer
+                        Lfsr = lfsr },
+                    area)
 
     let private pulseOutput (channel: PulseChannel) =
         if not channel.Enabled || not channel.DacEnabled then
@@ -852,13 +847,13 @@ module Apu =
                 single channel.Envelope.Volume / single MaxVolume
 
     let private waveOutput (io: byte[]) (channel: WaveChannel) =
-        single (waveOutputUnits io channel) / 15.0f
+        single (waveOutputUnitsAt io channel channel.Position) / 15.0f
 
     let private waveCycleAverage (io: byte[]) (channel: WaveChannel) =
         let mutable units = 0
 
         for position in 0..31 do
-            units <- units + waveOutputUnits io { channel with Position = position }
+            units <- units + waveOutputUnitsAt io channel position
 
         single units / (32.0f * 15.0f)
 
@@ -874,19 +869,13 @@ module Apu =
         else
             -single channel.Envelope.Volume / single MaxVolume
 
-    let private mixSample waveOverride noiseOverride (io: byte[]) (state: State) =
+    let private mixSample channel3 channel4 (io: byte[]) pulse1 pulse2 =
         let nr50 = io[0x24]
         let nr51 = io[0x25]
         let leftVolume = single ((int (nr50 >>> 4) &&& 0x07) + 1) / 8.0f
         let rightVolume = single ((int nr50 &&& 0x07) + 1) / 8.0f
-        let channel1 = pulseOutput state.Pulse1
-        let channel2 = pulseOutput state.Pulse2
-
-        let channel3 =
-            waveOverride |> Option.defaultWith (fun () -> waveOutput io state.Wave)
-
-        let channel4 =
-            noiseOverride |> Option.defaultWith (fun () -> noiseOutput state.Noise)
+        let channel1 = pulseOutput pulse1
+        let channel2 = pulseOutput pulse2
 
         let left =
             ((if nr51 &&& 0x10uy <> 0uy then channel1 else 0.0f)
@@ -914,16 +903,6 @@ module Apu =
         let skipNextClock = skipNextFrameSequencerClockCore
         let resetDivider = resetDivCore
 
-        let advance cycles state =
-            let mutable current = state
-            let mutable frameCycles = current.FrameSequencerCycles + cycles
-
-            while frameCycles >= FrameSequencerPeriodCycles do
-                frameCycles <- frameCycles - FrameSequencerPeriodCycles
-                current <- clockDivApuEvent current
-
-            { current with
-                FrameSequencerCycles = frameCycles }
 
     /// Applies one write to an audio register and returns updated register and APU state.
     let writeRegister index value io state = RegisterIo.write index value io state
@@ -940,62 +919,93 @@ module Apu =
         if io[0x26] &&& 0x80uy = 0uy then
             initial
         else
-            let mutable current = state
+            // The chunk loop runs once per output sample (~800/frame), so it
+            // keeps scalar state in locals and only materializes a State
+            // record at frame-sequencer events and on return, instead of
+            // copying the whole state (and channel records) every chunk.
+            let mutable frameSequencerStep = state.FrameSequencerStep
+            let mutable frameSequencerCycles = state.FrameSequencerCycles
+            let mutable skipNextClock = state.SkipNextFrameSequencerClock
+            let mutable sampleCycles = state.SampleCycles
+            let mutable waveSampleArea = state.WaveSampleArea
+            let mutable waveSampleCycles = state.WaveSampleCycles
+            let mutable noiseSampleArea = state.NoiseSampleArea
+            let mutable noiseSampleCycles = state.NoiseSampleCycles
+            let mutable pulse1 = state.Pulse1
+            let mutable pulse2 = state.Pulse2
+            let mutable wave = state.Wave
+            let mutable noise = state.Noise
+            let mutable pendingSamples = state.PendingSamples
             let mutable remaining = cycles
 
+            let buildState () : State =
+                { FrameSequencerStep = frameSequencerStep
+                  FrameSequencerCycles = frameSequencerCycles
+                  SkipNextFrameSequencerClock = skipNextClock
+                  SampleCycles = sampleCycles
+                  WaveSampleArea = waveSampleArea
+                  WaveSampleCycles = waveSampleCycles
+                  NoiseSampleArea = noiseSampleArea
+                  NoiseSampleCycles = noiseSampleCycles
+                  Pulse1 = pulse1
+                  Pulse2 = pulse2
+                  Wave = wave
+                  Noise = noise
+                  PendingSamples = pendingSamples }
+
             while remaining > 0 do
-                let sampleUnitsRemaining = int64 Hardware.DmgClockHz - current.SampleCycles
+                let sampleUnitsRemaining = int64 Hardware.DmgClockHz - sampleCycles
 
                 let cyclesUntilSample =
                     int ((sampleUnitsRemaining + int64 SampleRate - 1L) / int64 SampleRate)
 
                 let chunk = min remaining cyclesUntilSample
-                let sequenced = FrameSequencer.advance chunk current
-                let wave, waveArea = tickWave chunk io sequenced.Wave
-                let noise, noiseArea = tickNoise chunk io[0x22] sequenced.Noise
-                let sampleCycles = sequenced.SampleCycles + int64 chunk * int64 SampleRate
 
-                current <-
-                    { sequenced with
-                        SampleCycles = sampleCycles
-                        WaveSampleArea = sequenced.WaveSampleArea + waveArea
-                        WaveSampleCycles = sequenced.WaveSampleCycles + chunk
-                        NoiseSampleArea = sequenced.NoiseSampleArea + noiseArea
-                        NoiseSampleCycles = sequenced.NoiseSampleCycles + chunk
-                        Pulse1 = tickPulse chunk sequenced.Pulse1
-                        Pulse2 = tickPulse chunk sequenced.Pulse2
-                        Wave = wave
-                        Noise = noise }
+                // Frame sequencer advance for this chunk (events are rare:
+                // one per 8192 cycles, chunks are at most ~88 cycles).
+                frameSequencerCycles <- frameSequencerCycles + chunk
 
+                while frameSequencerCycles >= FrameSequencerPeriodCycles do
+                    frameSequencerCycles <- frameSequencerCycles - FrameSequencerPeriodCycles
+                    let sequenced = clockDivApuEvent (buildState ())
+                    frameSequencerStep <- sequenced.FrameSequencerStep
+                    skipNextClock <- sequenced.SkipNextFrameSequencerClock
+                    pulse1 <- sequenced.Pulse1
+                    pulse2 <- sequenced.Pulse2
+                    wave <- sequenced.Wave
+                    noise <- sequenced.Noise
+
+                let struct (nextWave, waveArea) = tickWave chunk io wave
+                let struct (nextNoise, noiseArea) = tickNoise chunk io[0x22] noise
+                wave <- nextWave
+                noise <- nextNoise
+                pulse1 <- tickPulse chunk pulse1
+                pulse2 <- tickPulse chunk pulse2
+                sampleCycles <- sampleCycles + int64 chunk * int64 SampleRate
+                waveSampleArea <- waveSampleArea + waveArea
+                waveSampleCycles <- waveSampleCycles + chunk
+                noiseSampleArea <- noiseSampleArea + noiseArea
+                noiseSampleCycles <- noiseSampleCycles + chunk
                 remaining <- remaining - chunk
 
-                if current.SampleCycles >= int64 Hardware.DmgClockHz then
-                    let averagedWave =
-                        if current.WaveSampleCycles = 0 then
-                            None
-                        elif waveAboveNyquist current.Wave then
-                            Some(waveCycleAverage io current.Wave)
+                if sampleCycles >= int64 Hardware.DmgClockHz then
+                    let channel3 =
+                        if waveSampleCycles = 0 then waveOutput io wave
+                        elif waveAboveNyquist wave then waveCycleAverage io wave
+                        else single waveSampleArea / single waveSampleCycles / 15.0f
+
+                    let channel4 =
+                        if noiseSampleCycles = 0 then
+                            noiseOutput noise
                         else
-                            Some(single current.WaveSampleArea / single current.WaveSampleCycles / 15.0f)
+                            single noiseSampleArea / single noiseSampleCycles / single MaxVolume
 
-                    let averagedNoise =
-                        if current.NoiseSampleCycles = 0 then
-                            None
-                        else
-                            Some(
-                                single current.NoiseSampleArea
-                                / single current.NoiseSampleCycles
-                                / single MaxVolume
-                            )
+                    sampleCycles <- sampleCycles - int64 Hardware.DmgClockHz
+                    waveSampleArea <- 0L
+                    waveSampleCycles <- 0
+                    noiseSampleArea <- 0L
+                    noiseSampleCycles <- 0
 
-                    current <-
-                        { current with
-                            SampleCycles = current.SampleCycles - int64 Hardware.DmgClockHz
-                            WaveSampleArea = 0L
-                            WaveSampleCycles = 0
-                            NoiseSampleArea = 0L
-                            NoiseSampleCycles = 0
-                            PendingSamples =
-                                appendSample (mixSample averagedWave averagedNoise io current) current.PendingSamples }
+                    pendingSamples <- appendSample (mixSample channel3 channel4 io pulse1 pulse2) pendingSamples
 
-            current
+            buildState ()

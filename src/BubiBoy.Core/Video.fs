@@ -90,14 +90,6 @@ module Video =
         else
             signedTileAddress tileIndex row
 
-    let private tilePixel memory bank tileAddress column =
-        let low = Bus.rawVramBankByte bank tileAddress memory
-        let high = Bus.rawVramBankByte bank (tileAddress + 1) memory
-        let shift = 7 - column
-        let lowBit = (low >>> shift) &&& 0x01uy
-        let highBit = (high >>> shift) &&& 0x01uy
-        int (lowBit ||| (highBit <<< 1))
-
     let private backgroundTileMapBase lcdc =
         if bitSet 3 lcdc then 0x9C00 else 0x9800
 
@@ -112,22 +104,20 @@ module Video =
           TileIndex: byte
           Attributes: byte }
 
-    [<Struct>]
-    type private BackgroundPixel =
-        { ColorNumber: int
-          Palette: int
-          Priority: bool }
-
     type private RenderScratch =
         private
             { Sprites: Sprite[]
               BackgroundShades: byte[]
-              BackgroundPriority: bool[] }
+              BackgroundPriority: bool[]
+              BgColors: uint32[]
+              ObjColors: uint32[] }
 
     let private createScratch () =
         { Sprites = Array.zeroCreate<Sprite> 10
           BackgroundShades = Array.zeroCreate<byte> Hardware.ScreenWidth
-          BackgroundPriority = Array.zeroCreate<bool> Hardware.ScreenWidth }
+          BackgroundPriority = Array.zeroCreate<bool> Hardware.ScreenWidth
+          BgColors = Array.zeroCreate<uint32> 32
+          ObjColors = Array.zeroCreate<uint32> 32 }
 
     let private threadScratch =
         new System.Threading.ThreadLocal<RenderScratch>(fun () -> createScratch ())
@@ -183,91 +173,130 @@ module Video =
 
         count
 
-    let private renderBackgroundPixel memory lcdc x y =
-        if not (bitSet 0 lcdc) then
-            { ColorNumber = 0
-              Palette = 0
-              Priority = false }
-        else
-            let scx = int (io 0x43 memory)
-            let scy = int (io 0x42 memory)
-            let sourceX = (x + scx) &&& 0xFF
-            let sourceY = (y + scy) &&& 0xFF
-            let tileColumn = sourceX / 8
-            let tileRow = sourceY / 8
-            let tileMapAddress = backgroundTileMapBase lcdc + tileRow * 32 + tileColumn
-            let tileIndex = Bus.rawVramBankByte 0 tileMapAddress memory
+    // Resolves all BG/OBJ palette colors for the line up front (8 palettes x
+    // 4 color numbers) so the pixel loops are plain table lookups. For DMG
+    // and compatibility modes only palette slots 0/1 are reachable, matching
+    // the previous per-pixel resolution exactly.
+    let private resolveLineColors memory (scratch: RenderScratch) =
+        let bgp = io 0x47 memory
+        let obp0 = io 0x48 memory
+        let obp1 = io 0x49 memory
 
-            let attributes =
-                if Bus.mode memory = Hardware.Cgb then
-                    Bus.rawVramBankByte 1 tileMapAddress memory
-                else
-                    0uy
+        match Bus.mode memory with
+        | Hardware.Dmg ->
+            for palette in 0..7 do
+                for colorNumber in 0..3 do
+                    scratch.BgColors[palette * 4 + colorNumber] <- pixelColor bgp colorNumber
 
-            let row =
-                if bitSet 6 attributes then
-                    7 - (sourceY % 8)
-                else
-                    sourceY % 8
+                    scratch.ObjColors[palette * 4 + colorNumber] <-
+                        pixelColor (if palette = 1 then obp1 else obp0) colorNumber
+        | Hardware.CgbCompatibility ->
+            for palette in 0..7 do
+                for colorNumber in 0..3 do
+                    scratch.BgColors[palette * 4 + colorNumber] <-
+                        cgbColor Bus.rawBgPaletteByte 0 (compatibilityColorNumber bgp colorNumber) memory
 
-            let column =
-                if bitSet 5 attributes then
-                    7 - (sourceX % 8)
-                else
-                    sourceX % 8
+                    scratch.ObjColors[palette * 4 + colorNumber] <-
+                        cgbColor
+                            Bus.rawObjPaletteByte
+                            palette
+                            (compatibilityColorNumber (if palette = 1 then obp1 else obp0) colorNumber)
+                            memory
+        | Hardware.Cgb ->
+            for palette in 0..7 do
+                for colorNumber in 0..3 do
+                    scratch.BgColors[palette * 4 + colorNumber] <-
+                        cgbColor Bus.rawBgPaletteByte palette colorNumber memory
 
-            let address = tileAddress lcdc tileIndex row
+                    scratch.ObjColors[palette * 4 + colorNumber] <-
+                        cgbColor Bus.rawObjPaletteByte palette colorNumber memory
 
-            { ColorNumber = tilePixel memory (int ((attributes >>> 3) &&& 0x01uy)) address column
-              Palette = int (attributes &&& 0x07uy)
-              Priority = bitSet 7 attributes }
-
-    // Returns the window pixel when the window covers (x, y); otherwise the background
-    // pixel. Folding the old Option-returning renderWindowPixel into the caller avoids a
-    // per-pixel Some allocation (BackgroundPixel is now a struct).
-    let private renderBackgroundOrWindowPixel memory lcdc x y =
+    // Renders the background/window layer one tile row segment at a time:
+    // tile index, attributes, and the two bitplane bytes are fetched once
+    // per tile instead of once per pixel.
+    let private renderBackgroundLine memory lcdc y (scratch: RenderScratch) (framebuffer: uint32[]) =
+        let lineStart = y * Hardware.ScreenWidth
+        let isCgb = Bus.mode memory = Hardware.Cgb
+        let bgEnabled = bitSet 0 lcdc
+        let scx = int (io 0x43 memory)
+        let scy = int (io 0x42 memory)
         let wx = int (io 0x4B memory) - 7
         let wy = int (io 0x4A memory)
+        let windowLine = bitSet 5 lcdc && y >= wy && y - wy < 256
 
-        if bitSet 5 lcdc && y >= wy && x >= wx && x - wx < 256 && y - wy < 256 then
-            let sourceX = x - wx
-            let sourceY = y - wy
-            let tileColumn = sourceX / 8
-            let tileRow = sourceY / 8
-            let tileMapAddress = windowTileMapBase lcdc + tileRow * 32 + tileColumn
-            let tileIndex = Bus.rawVramBankByte 0 tileMapAddress memory
+        let windowStartX =
+            if windowLine && wx < Hardware.ScreenWidth then
+                max wx 0
+            else
+                Hardware.ScreenWidth
 
-            let attributes =
-                if Bus.mode memory = Hardware.Cgb then
-                    Bus.rawVramBankByte 1 tileMapAddress memory
-                else
-                    0uy
+        let mutable x = 0
 
-            let row =
-                if bitSet 6 attributes then
-                    7 - (sourceY % 8)
-                else
-                    sourceY % 8
+        while x < Hardware.ScreenWidth do
+            let inWindow = x >= windowStartX
+            let regionEnd = if inWindow then Hardware.ScreenWidth else windowStartX
 
-            let column =
-                if bitSet 5 attributes then
-                    7 - (sourceX % 8)
-                else
-                    sourceX % 8
+            if not inWindow && not bgEnabled then
+                // Background disabled: color 0, palette 0, no priority.
+                while x < regionEnd do
+                    scratch.BackgroundShades[x] <- 0uy
+                    scratch.BackgroundPriority[x] <- false
+                    framebuffer[lineStart + x] <- scratch.BgColors[0]
+                    x <- x + 1
+            else
+                let sourceX = if inWindow then x - wx else (x + scx) &&& 0xFF
 
-            let address = tileAddress lcdc tileIndex row
+                let sourceY = if inWindow then y - wy else (y + scy) &&& 0xFF
 
-            { ColorNumber = tilePixel memory (int ((attributes >>> 3) &&& 0x01uy)) address column
-              Palette = int (attributes &&& 0x07uy)
-              Priority = bitSet 7 attributes }
-        else
-            renderBackgroundPixel memory lcdc x y
+                let tileMapBase =
+                    if inWindow then
+                        windowTileMapBase lcdc
+                    else
+                        backgroundTileMapBase lcdc
+
+                let tileMapAddress = tileMapBase + (sourceY / 8) * 32 + sourceX / 8
+                let tileIndex = Bus.rawVramBankByte 0 tileMapAddress memory
+
+                let attributes =
+                    if isCgb then
+                        Bus.rawVramBankByte 1 tileMapAddress memory
+                    else
+                        0uy
+
+                let row =
+                    if bitSet 6 attributes then
+                        7 - (sourceY % 8)
+                    else
+                        sourceY % 8
+
+                let address = tileAddress lcdc tileIndex row
+                let bank = int ((attributes >>> 3) &&& 0x01uy)
+                let low = Bus.rawVramBankByte bank address memory
+                let high = Bus.rawVramBankByte bank (address + 1) memory
+                let palette = int (attributes &&& 0x07uy)
+                let priority = bitSet 7 attributes
+                let xFlip = bitSet 5 attributes
+                let segmentLength = min (8 - (sourceX % 8)) (regionEnd - x)
+
+                for i in 0 .. segmentLength - 1 do
+                    let columnInTile = (sourceX + i) % 8
+                    let column = if xFlip then 7 - columnInTile else columnInTile
+                    let shift = 7 - column
+
+                    let colorNumber =
+                        int (((low >>> shift) &&& 0x01uy) ||| (((high >>> shift) &&& 0x01uy) <<< 1))
+
+                    scratch.BackgroundShades[x] <- byte colorNumber
+                    scratch.BackgroundPriority[x] <- priority
+                    framebuffer[lineStart + x] <- scratch.BgColors[palette * 4 + colorNumber]
+                    x <- x + 1
 
     let private renderSpriteLine (memory: Bus.Memory) lcdc y (scratch: RenderScratch) (framebuffer: uint32[]) =
         if bitSet 1 lcdc then
             let spriteHeight = if bitSet 2 lcdc then 16 else 8
             let sprites = scratch.Sprites
             let count = collectLineSprites memory spriteHeight y sprites
+            let isCgb = Bus.mode memory = Hardware.Cgb
 
             for spriteSlot in 0 .. count - 1 do
                 let sprite = sprites[spriteSlot]
@@ -280,25 +309,12 @@ module Video =
 
                 let attributes = sprite.Attributes
 
-                let palette =
-                    if bitSet 4 attributes then
-                        io 0x49 memory
-                    else
-                        io 0x48 memory
-
                 let cgbPalette =
-                    if Bus.mode memory = Hardware.Cgb then
-                        int (attributes &&& 0x07uy)
-                    elif bitSet 4 attributes then
-                        1
-                    else
-                        0
+                    if isCgb then int (attributes &&& 0x07uy)
+                    elif bitSet 4 attributes then 1
+                    else 0
 
-                let cgbTileBank =
-                    if Bus.mode memory = Hardware.Cgb then
-                        int ((attributes >>> 3) &&& 0x01uy)
-                    else
-                        0
+                let cgbTileBank = if isCgb then int ((attributes >>> 3) &&& 0x01uy) else 0
 
                 let xFlip = bitSet 5 attributes
                 let yFlip = bitSet 6 attributes
@@ -312,13 +328,18 @@ module Video =
                     let tileOffset = if spriteHeight = 16 && sourceY >= 8 then 1 else 0
                     let row = sourceY % 8
                     let address = unsignedTileAddress (tileIndex + byte tileOffset) row
+                    let low = Bus.rawVramBankByte cgbTileBank address memory
+                    let high = Bus.rawVramBankByte cgbTileBank (address + 1) memory
 
                     for xInSprite in 0..7 do
                         let x = sprite.X + xInSprite
 
                         if x >= 0 && x < Hardware.ScreenWidth then
                             let sourceX = if xFlip then 7 - xInSprite else xInSprite
-                            let colorNumber = tilePixel memory cgbTileBank address sourceX
+                            let shift = 7 - sourceX
+
+                            let colorNumber =
+                                int (((low >>> shift) &&& 0x01uy) ||| (((high >>> shift) &&& 0x01uy) <<< 1))
 
                             if colorNumber <> 0 then
                                 let pixelIndex = y * Hardware.ScreenWidth + x
@@ -326,16 +347,7 @@ module Video =
                                 let backgroundWins = scratch.BackgroundPriority[x] && backgroundIsOpaque
 
                                 if not backgroundWins && (not behindBackground || not backgroundIsOpaque) then
-                                    framebuffer[pixelIndex] <-
-                                        match Bus.mode memory with
-                                        | Hardware.Dmg -> pixelColor palette colorNumber
-                                        | Hardware.CgbCompatibility ->
-                                            cgbColor
-                                                Bus.rawObjPaletteByte
-                                                cgbPalette
-                                                (compatibilityColorNumber palette colorNumber)
-                                                memory
-                                        | Hardware.Cgb -> cgbColor Bus.rawObjPaletteByte cgbPalette colorNumber memory
+                                    framebuffer[pixelIndex] <- scratch.ObjColors[cgbPalette * 4 + colorNumber]
 
     let private renderScanlineWithScratch y memory (framebuffer: uint32[]) scratch =
         let lcdc = io 0x40 memory
@@ -344,27 +356,8 @@ module Video =
             let lineStart = y * Hardware.ScreenWidth
 
             if bitSet 7 lcdc then
-                let bgp = io 0x47 memory
-
-                for x in 0 .. Hardware.ScreenWidth - 1 do
-                    let backgroundPixel = renderBackgroundOrWindowPixel memory lcdc x y
-
-                    let pixelIndex = lineStart + x
-                    scratch.BackgroundShades[x] <- byte backgroundPixel.ColorNumber
-                    scratch.BackgroundPriority[x] <- backgroundPixel.Priority
-
-                    framebuffer[pixelIndex] <-
-                        match Bus.mode memory with
-                        | Hardware.Dmg -> pixelColor bgp backgroundPixel.ColorNumber
-                        | Hardware.CgbCompatibility ->
-                            cgbColor
-                                Bus.rawBgPaletteByte
-                                0
-                                (compatibilityColorNumber bgp backgroundPixel.ColorNumber)
-                                memory
-                        | Hardware.Cgb ->
-                            cgbColor Bus.rawBgPaletteByte backgroundPixel.Palette backgroundPixel.ColorNumber memory
-
+                resolveLineColors memory scratch
+                renderBackgroundLine memory lcdc y scratch framebuffer
                 renderSpriteLine memory lcdc y scratch framebuffer
             else
                 for x in 0 .. Hardware.ScreenWidth - 1 do
