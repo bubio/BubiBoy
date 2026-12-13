@@ -166,3 +166,31 @@ These were tried and reverted because the benchmark did not support them. Record
   struct/byref design. Current allocation is already below the pre-machine-cycle baseline, so this
   broad signature rewrite was not justified in this pass. Mutating the caller's bus value would break
   state-transition expectations and is not an acceptable shortcut.
+
+## Whole-copy removal on write paths (2026-12-13)
+
+Cartridge RAM, CGB palette RAM, and the APU register Io array were copied on
+every written byte, unlike the other bus byte arrays which are already mutated
+in place. They now mutate in place too; snapshots still copy on capture. APU
+register writes also rebuild only the written channel instead of all four
+(rebuilding the others from unchanged registers is idempotent), bank
+normalization uses a mask for power-of-two bank counts, and the boot-ROM read
+check no longer allocates an `Option.bind` closure per bus read.
+
+Measured with a focused harness (Release, .NET 10, synthetic MBC5/CGB/APU
+sessions; allocation is the deterministic signal):
+
+| Path | Before | After |
+| --- | --- | --- |
+| SRAM byte write, 128 KiB RAM | 19,609 ns / 131,587 B | ~330 ns / 168 B |
+| APU register write (NR12) | 570 ns / 784 B | ~340-470 ns / 360 B |
+| CGB palette write | 146 ns / 256 B | ~47 ns / 0 B |
+| Banked ROM read | 53 ns / 0 B | ~29-63 ns / 0 B |
+
+The BenchmarkDotNet synthetic ROM is ROM-only and does not exercise these
+paths, so `Emulator.runFrame` allocation is unchanged (5,159,555 B, short job).
+
+Measured and rejected in the same pass: `[<Struct>]` on the MBC state records
+and `MbcState` union. MBC5 bank-switch writes went from 288 B to 296 B
+allocated with no time win, because the wider struct is copied inside every
+`CartridgeImage`/`Bus.Memory` replacement.

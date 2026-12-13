@@ -200,11 +200,17 @@ module CartridgeMemory =
                           RamBanks = ramSize.Banks
                           Mbc = mbcState header.CartridgeKind }
 
+    // Bank counts are powers of two for every supported ROM/RAM size, so the
+    // common case is a mask; the modulo fallback keeps odd counts correct.
     let private normalizeRomBank bankCount bank =
-        if bankCount <= 0 then 0 else bank % bankCount
+        if bankCount <= 0 then
+            0
+        elif bankCount &&& (bankCount - 1) = 0 then
+            bank &&& (bankCount - 1)
+        else
+            bank % bankCount
 
-    let private normalizeBankForDebug bankCount bank =
-        if bankCount <= 0 then 0 else bank % bankCount
+    let private normalizeBankForDebug bankCount bank = normalizeRomBank bankCount bank
 
     let private readRomBank image bank offset =
         let normalizedBank = normalizeRomBank image.RomBanks bank
@@ -216,8 +222,14 @@ module CartridgeMemory =
         else
             let normalizedBank = normalizeRomBank image.RamBanks bank
             let baseOffset = normalizedBank * ramBankSize
-            let bankedOffset = baseOffset + (offset % ramBankSize)
-            let effectiveOffset = bankedOffset % image.Ram.Length
+            let bankedOffset = baseOffset + (offset &&& (ramBankSize - 1))
+            // Ram.Length is a power of two except the 2 KiB size; mask only then.
+            let effectiveOffset =
+                if image.Ram.Length &&& (image.Ram.Length - 1) = 0 then
+                    bankedOffset &&& (image.Ram.Length - 1)
+                else
+                    bankedOffset % image.Ram.Length
+
             image.Ram[effectiveOffset]
 
     /// Reads one byte from a physical cartridge RAM bank without consulting the
@@ -240,17 +252,25 @@ module CartridgeMemory =
             else
                 0xFFuy
 
+    // Cartridge RAM is mutated in place, like the bus byte arrays (see
+    // docs/performance.md): copying up to 128 KiB per written byte dominated
+    // save-heavy games. Snapshots copy the array when capturing state.
     let private writeRamBank image bank offset value =
         if image.Ram.Length = 0 then
             image
         else
             let normalizedBank = normalizeRomBank image.RamBanks bank
-            let nextRam = Array.copy image.Ram
             let baseOffset = normalizedBank * ramBankSize
-            let bankedOffset = baseOffset + (offset % ramBankSize)
-            let effectiveOffset = bankedOffset % nextRam.Length
-            nextRam[effectiveOffset] <- value
-            { image with Ram = nextRam }
+            let bankedOffset = baseOffset + (offset &&& (ramBankSize - 1))
+
+            let effectiveOffset =
+                if image.Ram.Length &&& (image.Ram.Length - 1) = 0 then
+                    bankedOffset &&& (image.Ram.Length - 1)
+                else
+                    bankedOffset % image.Ram.Length
+
+            image.Ram[effectiveOffset] <- value
+            image
 
     let private mbc3RtcRegisterIndex selector =
         if selector >= 0x08 && selector <= 0x0C then
@@ -417,9 +437,8 @@ module CartridgeMemory =
                                 { state with
                                     RomBank = if bank = 0 then 1 else bank } }
             | addr when addr >= 0xA000 && addr <= 0xBFFF && state.RamEnabled ->
-                let nextRam = Array.copy image.Ram
-                nextRam[(addr - 0xA000) &&& 0x01FF] <- value &&& 0x0Fuy
-                { image with Ram = nextRam }
+                image.Ram[(addr - 0xA000) &&& 0x01FF] <- value &&& 0x0Fuy
+                image
             | _ -> image
 
     module private Mbc3Controller =

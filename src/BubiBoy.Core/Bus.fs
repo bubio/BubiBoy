@@ -604,11 +604,11 @@ module Bus =
             let index = int (paletteRegister &&& 0x3Fuy)
             paletteRam[index]
 
+        // Palette RAM is mutated in place like the other bus byte arrays.
         let paletteWrite indexRegister value (paletteRam: byte[]) =
             let index = int (indexRegister &&& 0x3Fuy)
-            let next = Array.copy paletteRam
-            next[index] <- value
-            next
+            paletteRam[index] <- value
+            paletteRam
 
         let incrementPaletteIndex indexRegister =
             if indexRegister &&& 0x80uy = 0uy then
@@ -654,16 +654,16 @@ module Bus =
                 HdmaRemaining = 0
                 HdmaActive = false }
 
+    // Written as a direct match so the common no-boot-ROM read path does not
+    // allocate a closure for Option.bind on every bus read.
     let private tryReadBootRom address memory =
-        memory.BootRom
-        |> Option.bind (fun bootRom ->
-            if not bootRom.Enabled then
-                None
-            else
-                match bootRom.Kind with
-                | Dmg when address <= 0x00FF -> Some bootRom.Bytes[address]
-                | Cgb when address <= 0x00FF || (address >= 0x0200 && address <= 0x08FF) -> Some bootRom.Bytes[address]
-                | _ -> None)
+        match memory.BootRom with
+        | Some bootRom when bootRom.Enabled ->
+            match bootRom.Kind with
+            | Dmg when address <= 0x00FF -> Some bootRom.Bytes[address]
+            | Cgb when address <= 0x00FF || (address >= 0x0200 && address <= 0x08FF) -> Some bootRom.Bytes[address]
+            | _ -> None
+        | _ -> None
 
     /// Reads one byte through the CPU-visible memory map.
     let readByte (address: uint16) memory =
@@ -906,20 +906,16 @@ module Bus =
             memory.Io[0x68] <- value ||| 0x40uy
             memory
         | 0xFF69 when CgbMemory.isCgb memory ->
-            let paletteRam = CgbMemory.paletteWrite memory.Io[0x68] value memory.BgPaletteRam
+            CgbMemory.paletteWrite memory.Io[0x68] value memory.BgPaletteRam |> ignore
             memory.Io[0x68] <- CgbMemory.incrementPaletteIndex memory.Io[0x68]
-
-            { memory with
-                BgPaletteRam = paletteRam }
+            memory
         | 0xFF6A when CgbMemory.isCgb memory ->
             memory.Io[0x6A] <- value ||| 0x40uy
             memory
         | 0xFF6B when CgbMemory.isCgb memory ->
-            let paletteRam = CgbMemory.paletteWrite memory.Io[0x6A] value memory.ObjPaletteRam
+            CgbMemory.paletteWrite memory.Io[0x6A] value memory.ObjPaletteRam |> ignore
             memory.Io[0x6A] <- CgbMemory.incrementPaletteIndex memory.Io[0x6A]
-
-            { memory with
-                ObjPaletteRam = paletteRam }
+            memory
         | 0xFF6C when CgbMemory.isCgb memory ->
             memory.Io[0x6C] <- 0xFEuy ||| (value &&& 0x01uy)
             memory
