@@ -15,33 +15,41 @@ module Bus =
           Sha256: string
           Enabled: bool }
 
+    /// Fields of bus state that change rarely (cartridge/bank/mode switches,
+    /// joypad input, snapshot restore). They live in a shared record so the
+    /// per-instruction working copy of Memory stays small; replacing one of
+    /// these fields copies this record instead, which is the rarer path.
+    type private ColdState =
+        { Cart: CartridgeMemory.CartridgeImage
+          GameMode: Hardware.GameBoyMode
+          Boot: BootRom option
+          VramData: byte[]
+          WramData: byte[]
+          OamData: byte[]
+          IoData: byte[]
+          HramData: byte[]
+          VramBankIndex: int
+          WramBankIndex: int
+          BgPaletteData: byte[]
+          ObjPaletteData: byte[]
+          IsDoubleSpeed: bool
+          SpeedSwitchArmed: bool
+          JoypadState: Joypad.State }
+
     /// Represents the complete mutable-memory and device state visible through the CPU bus.
     type Memory =
         private
-            { Cartridge: CartridgeMemory.CartridgeImage
-              Mode: Hardware.GameBoyMode
-              BootRom: BootRom option
-              Vram: byte[]
-              Wram: byte[]
-              Oam: byte[]
-              Io: byte[]
-              Hram: byte[]
-              VramBank: int
-              WramBank: int
-              BgPaletteRam: byte[]
-              ObjPaletteRam: byte[]
-              DoubleSpeed: bool
-              SpeedSwitchPrepared: bool
+            { Cold: ColdState
               mutable HdmaSource: uint16
               mutable HdmaDestination: uint16
               mutable HdmaRemaining: int
               mutable HdmaActive: bool
               mutable Timer: Timer.State
               mutable Lcd: Lcd.State
-              Joypad: Joypad.State
               mutable Apu: Apu.State
               mutable PendingApuCycles: int
               InterruptEnable: byte }
+
 
     /// Contains a serializable copy of bus-owned memory and device state.
     type Snapshot =
@@ -178,27 +186,28 @@ module Bus =
         | Cartridge.CgbOnly -> Hardware.Cgb
 
     let private createMemory cartridge mode bootRom io =
-        { Cartridge = cartridge
-          Mode = mode
-          BootRom = bootRom
-          Vram = Array.zeroCreate<byte> VramSize
-          Wram = Array.zeroCreate<byte> WramSize
-          Oam = Array.zeroCreate<byte> OamSize
-          Io = io mode
-          Hram = Array.zeroCreate<byte> HramSize
-          VramBank = 0
-          WramBank = 1
-          BgPaletteRam = Array.zeroCreate<byte> 64
-          ObjPaletteRam = Array.zeroCreate<byte> 64
-          DoubleSpeed = false
-          SpeedSwitchPrepared = false
+        { Cold =
+            { Cart = cartridge
+              GameMode = mode
+              Boot = bootRom
+              VramData = Array.zeroCreate<byte> VramSize
+              WramData = Array.zeroCreate<byte> WramSize
+              OamData = Array.zeroCreate<byte> OamSize
+              IoData = io mode
+              HramData = Array.zeroCreate<byte> HramSize
+              VramBankIndex = 0
+              WramBankIndex = 1
+              BgPaletteData = Array.zeroCreate<byte> 64
+              ObjPaletteData = Array.zeroCreate<byte> 64
+              IsDoubleSpeed = false
+              SpeedSwitchArmed = false
+              JoypadState = Joypad.initial }
           HdmaSource = 0us
           HdmaDestination = 0us
           HdmaRemaining = 0
           HdmaActive = false
           Timer = Timer.initial
           Lcd = Lcd.initial
-          Joypad = Joypad.initial
           Apu = Apu.initial
           PendingApuCycles = 0
           InterruptEnable = 0uy }
@@ -255,9 +264,9 @@ module Bus =
 
     let private synchronizeApu memory =
         if memory.PendingApuCycles > 0 then
-            if memory.Io[0x26] &&& 0x80uy <> 0uy then
-                memory.Apu <- Apu.tick memory.PendingApuCycles memory.Io memory.Apu
-                memory.Io[0x26] <- Apu.statusRegister memory.Io memory.Apu
+            if memory.Cold.IoData[0x26] &&& 0x80uy <> 0uy then
+                memory.Apu <- Apu.tick memory.PendingApuCycles memory.Cold.IoData memory.Apu
+                memory.Cold.IoData[0x26] <- Apu.statusRegister memory.Cold.IoData memory.Apu
 
             memory.PendingApuCycles <- 0
 
@@ -275,28 +284,28 @@ module Bus =
         let capture (memory: Memory) : Snapshot =
             synchronizeApu memory |> ignore
 
-            { CartridgeSnapshot = CartridgeMemory.snapshot memory.Cartridge
-              ModeSnapshot = memory.Mode
-              BootRomEnabledSnapshot = memory.BootRom |> Option.exists (fun bootRom -> bootRom.Enabled)
-              BootRomSha256Snapshot = memory.BootRom |> Option.map (fun bootRom -> bootRom.Sha256)
-              VramSnapshot = Array.copy memory.Vram
-              WramSnapshot = Array.copy memory.Wram
-              OamSnapshot = Array.copy memory.Oam
-              IoSnapshot = Array.copy memory.Io
-              HramSnapshot = Array.copy memory.Hram
-              VramBankSnapshot = memory.VramBank
-              WramBankSnapshot = memory.WramBank
-              BgPaletteRamSnapshot = Array.copy memory.BgPaletteRam
-              ObjPaletteRamSnapshot = Array.copy memory.ObjPaletteRam
-              DoubleSpeedSnapshot = memory.DoubleSpeed
-              SpeedSwitchPreparedSnapshot = memory.SpeedSwitchPrepared
+            { CartridgeSnapshot = CartridgeMemory.snapshot memory.Cold.Cart
+              ModeSnapshot = memory.Cold.GameMode
+              BootRomEnabledSnapshot = memory.Cold.Boot |> Option.exists (fun bootRom -> bootRom.Enabled)
+              BootRomSha256Snapshot = memory.Cold.Boot |> Option.map (fun bootRom -> bootRom.Sha256)
+              VramSnapshot = Array.copy memory.Cold.VramData
+              WramSnapshot = Array.copy memory.Cold.WramData
+              OamSnapshot = Array.copy memory.Cold.OamData
+              IoSnapshot = Array.copy memory.Cold.IoData
+              HramSnapshot = Array.copy memory.Cold.HramData
+              VramBankSnapshot = memory.Cold.VramBankIndex
+              WramBankSnapshot = memory.Cold.WramBankIndex
+              BgPaletteRamSnapshot = Array.copy memory.Cold.BgPaletteData
+              ObjPaletteRamSnapshot = Array.copy memory.Cold.ObjPaletteData
+              DoubleSpeedSnapshot = memory.Cold.IsDoubleSpeed
+              SpeedSwitchPreparedSnapshot = memory.Cold.SpeedSwitchArmed
               HdmaSourceSnapshot = memory.HdmaSource
               HdmaDestinationSnapshot = memory.HdmaDestination
               HdmaRemainingSnapshot = memory.HdmaRemaining
               HdmaActiveSnapshot = memory.HdmaActive
               TimerSnapshot = memory.Timer
               LcdSnapshot = memory.Lcd
-              JoypadSnapshot = memory.Joypad
+              JoypadSnapshot = memory.Cold.JoypadState
               ApuSnapshot = Apu.snapshot memory.Apu
               InterruptEnableSnapshot = memory.InterruptEnable }
 
@@ -320,7 +329,7 @@ module Bus =
             |> Result.bind (fun () -> validateArray "CGB object palette RAM" 64 snapshot.ObjPaletteRamSnapshot)
             |> Result.bind (fun () ->
                 if snapshot.BootRomEnabledSnapshot then
-                    match current.BootRom, snapshot.BootRomSha256Snapshot with
+                    match current.Cold.Boot, snapshot.BootRomSha256Snapshot with
                     | Some bootRom, Some expected when bootRom.Sha256 = expected -> Ok()
                     | Some bootRom, Some expected ->
                         Error
@@ -329,41 +338,42 @@ module Bus =
                     | _, None -> Error "Save state has an enabled boot ROM without an identity."
                 else
                     Ok())
-            |> Result.bind (fun () -> CartridgeMemory.restoreSnapshot snapshot.CartridgeSnapshot current.Cartridge)
+            |> Result.bind (fun () -> CartridgeMemory.restoreSnapshot snapshot.CartridgeSnapshot current.Cold.Cart)
             |> Result.map (fun cartridge ->
                 let bootRom =
                     if snapshot.BootRomEnabledSnapshot then
-                        current.BootRom
+                        current.Cold.Boot
                     else
-                        current.BootRom
+                        current.Cold.Boot
                         |> Option.filter (fun value -> snapshot.BootRomSha256Snapshot = Some value.Sha256)
                         |> Option.map (fun value -> { value with Enabled = false })
 
-                { Cartridge = cartridge
-                  Mode = snapshot.ModeSnapshot
-                  BootRom = bootRom
-                  Vram = Array.copy snapshot.VramSnapshot
-                  Wram = Array.copy snapshot.WramSnapshot
-                  Oam = Array.copy snapshot.OamSnapshot
-                  Io = restoreIoSnapshot snapshot
-                  Hram = Array.copy snapshot.HramSnapshot
-                  VramBank = snapshot.VramBankSnapshot &&& 0x01
-                  WramBank =
-                    if snapshot.WramBankSnapshot = 0 then
-                        1
-                    else
-                        snapshot.WramBankSnapshot &&& 0x07
-                  BgPaletteRam = Array.copy snapshot.BgPaletteRamSnapshot
-                  ObjPaletteRam = Array.copy snapshot.ObjPaletteRamSnapshot
-                  DoubleSpeed = snapshot.DoubleSpeedSnapshot
-                  SpeedSwitchPrepared = snapshot.SpeedSwitchPreparedSnapshot
+                { Cold =
+                    { Cart = cartridge
+                      GameMode = snapshot.ModeSnapshot
+                      Boot = bootRom
+                      VramData = Array.copy snapshot.VramSnapshot
+                      WramData = Array.copy snapshot.WramSnapshot
+                      OamData = Array.copy snapshot.OamSnapshot
+                      IoData = restoreIoSnapshot snapshot
+                      HramData = Array.copy snapshot.HramSnapshot
+                      VramBankIndex = snapshot.VramBankSnapshot &&& 0x01
+                      WramBankIndex =
+                        if snapshot.WramBankSnapshot = 0 then
+                            1
+                        else
+                            snapshot.WramBankSnapshot &&& 0x07
+                      BgPaletteData = Array.copy snapshot.BgPaletteRamSnapshot
+                      ObjPaletteData = Array.copy snapshot.ObjPaletteRamSnapshot
+                      IsDoubleSpeed = snapshot.DoubleSpeedSnapshot
+                      SpeedSwitchArmed = snapshot.SpeedSwitchPreparedSnapshot
+                      JoypadState = snapshot.JoypadSnapshot }
                   HdmaSource = snapshot.HdmaSourceSnapshot
                   HdmaDestination = snapshot.HdmaDestinationSnapshot
                   HdmaRemaining = max 0 snapshot.HdmaRemainingSnapshot
                   HdmaActive = snapshot.HdmaActiveSnapshot
                   Timer = snapshot.TimerSnapshot
                   Lcd = snapshot.LcdSnapshot
-                  Joypad = snapshot.JoypadSnapshot
                   Apu = Apu.restore snapshot.ApuSnapshot
                   PendingApuCycles = 0
                   InterruptEnable = snapshot.InterruptEnableSnapshot })
@@ -374,112 +384,128 @@ module Bus =
 
     let private unusableRead = 0xFFuy
 
-    let private lcdEnabled memory = memory.Io[0x40] &&& 0x80uy <> 0uy
+    let private lcdEnabled memory =
+        memory.Cold.IoData[0x40] &&& 0x80uy <> 0uy
 
     /// Returns the loaded cartridge state.
-    let cartridge memory = memory.Cartridge
+    let cartridge memory = memory.Cold.Cart
 
     /// Returns the current joypad state.
-    let joypad memory = memory.Joypad
+    let joypad memory = memory.Cold.JoypadState
 
     /// Returns the active hardware compatibility mode.
-    let mode memory = memory.Mode
+    let mode memory = memory.Cold.GameMode
 
     /// Returns whether CGB palette RAM supplies the displayed colors.
     let usesColorPalettes memory =
-        memory.Mode = Hardware.Cgb || memory.Mode = Hardware.CgbCompatibility
+        memory.Cold.GameMode = Hardware.Cgb
+        || memory.Cold.GameMode = Hardware.CgbCompatibility
 
     /// Returns whether the boot ROM is still mapped into the CPU address space.
     let isBootRomEnabled memory =
-        memory.BootRom |> Option.exists (fun bootRom -> bootRom.Enabled)
+        memory.Cold.Boot |> Option.exists (fun bootRom -> bootRom.Enabled)
 
     /// Returns the SHA-256 identity of the attached boot ROM, when present.
     let bootRomSha256 memory =
-        memory.BootRom |> Option.map (fun bootRom -> bootRom.Sha256)
+        memory.Cold.Boot |> Option.map (fun bootRom -> bootRom.Sha256)
 
     let internal hardwareCyclesForCpuCycles cycles memory =
-        if memory.DoubleSpeed then cycles / 2 else cycles
+        if memory.Cold.IsDoubleSpeed then cycles / 2 else cycles
 
     /// Replaces cartridge state while preserving all other bus state.
-    let withCartridge cartridge memory = { memory with Cartridge = cartridge }
+    let withCartridge cartridge memory =
+        { memory with
+            Cold = { memory.Cold with Cart = cartridge } }
 
     let internal lcdState memory = memory.Lcd
 
-    let internal rawIoByte index memory = memory.Io[index]
+    let internal interruptEnable memory = memory.InterruptEnable
+
+    let internal rawIoByte index memory = memory.Cold.IoData[index]
 
     let internal rawVramByte address memory =
-        memory.Vram[memory.VramBank * VramBankSize + address - 0x8000]
+        memory.Cold.VramData[memory.Cold.VramBankIndex * VramBankSize + address - 0x8000]
 
     let internal rawVramBankByte bank address memory =
-        memory.Vram[(bank &&& 0x01) * VramBankSize + address - 0x8000]
+        memory.Cold.VramData[(bank &&& 0x01) * VramBankSize + address - 0x8000]
 
-    let internal rawOamByte index memory = memory.Oam[index]
+    let internal rawOamByte index memory = memory.Cold.OamData[index]
 
-    let internal rawBgPaletteByte index memory = memory.BgPaletteRam[index &&& 0x3F]
+    let internal rawBgPaletteByte index memory =
+        memory.Cold.BgPaletteData[index &&& 0x3F]
 
-    let internal rawObjPaletteByte index memory = memory.ObjPaletteRam[index &&& 0x3F]
+    let internal rawObjPaletteByte index memory =
+        memory.Cold.ObjPaletteData[index &&& 0x3F]
 
     let private readInspectionByte (address: uint32) memory =
         let readNativeAddress (nativeAddress: int) =
             match nativeAddress with
-            | value when value <= 0x7FFF -> CartridgeMemory.readByte (uint16 value) memory.Cartridge
+            | value when value <= 0x7FFF -> CartridgeMemory.readByte (uint16 value) memory.Cold.Cart
             | value when value >= 0x8000 && value <= 0x9FFF ->
-                memory.Vram[memory.VramBank * VramBankSize + value - 0x8000]
+                memory.Cold.VramData[memory.Cold.VramBankIndex * VramBankSize + value - 0x8000]
             | value when value >= 0xA000 && value <= 0xBFFF ->
-                CartridgeMemory.readPhysicalRamByte 0 (value - 0xA000) memory.Cartridge
-            | value when value >= 0xC000 && value <= 0xCFFF -> memory.Wram[value - 0xC000]
+                CartridgeMemory.readPhysicalRamByte 0 (value - 0xA000) memory.Cold.Cart
+            | value when value >= 0xC000 && value <= 0xCFFF -> memory.Cold.WramData[value - 0xC000]
             // The RetroAchievements Game Boy map exposes bank 1 here even when
             // a different CGB WRAM bank is selected by SVBK.
-            | value when value >= 0xD000 && value <= 0xDFFF -> memory.Wram[WramBankSize + value - 0xD000]
+            | value when value >= 0xD000 && value <= 0xDFFF -> memory.Cold.WramData[WramBankSize + value - 0xD000]
             | value when value >= 0xE000 && value <= 0xFDFF ->
                 let mirrored = value - 0x2000
 
                 if mirrored <= 0xCFFF then
-                    memory.Wram[mirrored - 0xC000]
+                    memory.Cold.WramData[mirrored - 0xC000]
                 else
-                    memory.Wram[WramBankSize + mirrored - 0xD000]
-            | value when value >= 0xFE00 && value <= 0xFE9F -> memory.Oam[value - 0xFE00]
+                    memory.Cold.WramData[WramBankSize + mirrored - 0xD000]
+            | value when value >= 0xFE00 && value <= 0xFE9F -> memory.Cold.OamData[value - 0xFE00]
             | value when value >= 0xFEA0 && value <= 0xFEFF -> 0xFFuy
-            | 0xFF00 -> Joypad.readP1 memory.Joypad
+            | 0xFF00 -> Joypad.readP1 memory.Cold.JoypadState
             | 0xFF04 -> Timer.div memory.Timer
-            | 0xFF0F -> 0xE0uy ||| (memory.Io[0x0F] &&& 0x1Fuy)
+            | 0xFF0F -> 0xE0uy ||| (memory.Cold.IoData[0x0F] &&& 0x1Fuy)
             | 0xFF41 ->
-                let raw = memory.Io[0x41] &&& 0xF8uy
-                let coincidence = if memory.Lcd.Line = memory.Io[0x45] then 0x04uy else 0uy
+                let raw = memory.Cold.IoData[0x41] &&& 0xF8uy
+
+                let coincidence =
+                    if memory.Lcd.Line = memory.Cold.IoData[0x45] then
+                        0x04uy
+                    else
+                        0uy
+
                 raw ||| coincidence ||| Lcd.modeBits memory.Lcd.Mode
             | 0xFF44 -> memory.Lcd.Line
-            | 0xFF4D when memory.Mode = Hardware.Cgb ->
+            | 0xFF4D when memory.Cold.GameMode = Hardware.Cgb ->
                 0x7Euy
-                ||| (if memory.DoubleSpeed then 0x80uy else 0uy)
-                ||| (if memory.SpeedSwitchPrepared then 0x01uy else 0uy)
-            | 0xFF4F when memory.Mode = Hardware.Cgb -> 0xFEuy ||| byte memory.VramBank
-            | 0xFF55 when memory.Mode = Hardware.Cgb ->
+                ||| (if memory.Cold.IsDoubleSpeed then 0x80uy else 0uy)
+                ||| (if memory.Cold.SpeedSwitchArmed then 0x01uy else 0uy)
+            | 0xFF4F when memory.Cold.GameMode = Hardware.Cgb -> 0xFEuy ||| byte memory.Cold.VramBankIndex
+            | 0xFF55 when memory.Cold.GameMode = Hardware.Cgb ->
                 if memory.HdmaActive then
                     byte (memory.HdmaRemaining - 1)
                 else
                     0xFFuy
-            | 0xFF69 when memory.Mode = Hardware.Cgb -> memory.BgPaletteRam[int (memory.Io[0x68] &&& 0x3Fuy)]
-            | 0xFF6B when memory.Mode = Hardware.Cgb -> memory.ObjPaletteRam[int (memory.Io[0x6A] &&& 0x3Fuy)]
-            | 0xFF6C when memory.Mode = Hardware.Cgb -> 0xFEuy ||| (memory.Io[0x6C] &&& 0x01uy)
-            | 0xFF70 when memory.Mode = Hardware.Cgb -> 0xF8uy ||| byte memory.WramBank
-            | value when value >= 0xFF00 && value <= 0xFF7F -> memory.Io[value - 0xFF00]
-            | value when value >= 0xFF80 && value <= 0xFFFE -> memory.Hram[value - 0xFF80]
+            | 0xFF69 when memory.Cold.GameMode = Hardware.Cgb ->
+                memory.Cold.BgPaletteData[int (memory.Cold.IoData[0x68] &&& 0x3Fuy)]
+            | 0xFF6B when memory.Cold.GameMode = Hardware.Cgb ->
+                memory.Cold.ObjPaletteData[int (memory.Cold.IoData[0x6A] &&& 0x3Fuy)]
+            | 0xFF6C when memory.Cold.GameMode = Hardware.Cgb -> 0xFEuy ||| (memory.Cold.IoData[0x6C] &&& 0x01uy)
+            | 0xFF70 when memory.Cold.GameMode = Hardware.Cgb -> 0xF8uy ||| byte memory.Cold.WramBankIndex
+            | value when value >= 0xFF00 && value <= 0xFF7F -> memory.Cold.IoData[value - 0xFF00]
+            | value when value >= 0xFF80 && value <= 0xFFFE -> memory.Cold.HramData[value - 0xFF80]
             | 0xFFFF -> memory.InterruptEnable
             | _ -> 0xFFuy
 
         if address <= 0xFFFFu then
             readNativeAddress (int address)
         elif address >= 0x10000u && address <= 0x15FFFu then
-            if memory.Mode = Hardware.Cgb then
+            if memory.Cold.GameMode = Hardware.Cgb then
                 let offset = int (address - 0x10000u)
                 let bank = 2 + offset / WramBankSize
-                memory.Wram[bank * WramBankSize + offset % WramBankSize]
+                memory.Cold.WramData[bank * WramBankSize + offset % WramBankSize]
             else
                 0xFFuy
         elif address >= 0x16000u && address <= 0x33FFFu then
             let offset = int (address - 0x16000u)
             let bank = 1 + offset / 0x2000
-            CartridgeMemory.readPhysicalRamByte bank (offset % 0x2000) memory.Cartridge
+            CartridgeMemory.readPhysicalRamByte bank (offset % 0x2000) memory.Cold.Cart
         else
             0xFFuy
 
@@ -519,27 +545,35 @@ module Bus =
 
     /// Returns bus state with one I/O byte replaced.
     let withIoByte index value memory =
-        let next = Array.copy memory.Io
+        let next = Array.copy memory.Cold.IoData
         next[index] <- value
-        { memory with Io = next }
+
+        { memory with
+            Cold = { memory.Cold with IoData = next } }
 
     /// Returns bus state with one byte in the selected VRAM bank replaced.
     let withVramByte address value memory =
-        let next = Array.copy memory.Vram
-        next[memory.VramBank * VramBankSize + address - 0x8000] <- value
-        { memory with Vram = next }
+        let next = Array.copy memory.Cold.VramData
+        next[memory.Cold.VramBankIndex * VramBankSize + address - 0x8000] <- value
+
+        { memory with
+            Cold = { memory.Cold with VramData = next } }
 
     /// Returns bus state with one byte in an explicit VRAM bank replaced.
     let withVramBankByte bank address value memory =
-        let next = Array.copy memory.Vram
+        let next = Array.copy memory.Cold.VramData
         next[(bank &&& 0x01) * VramBankSize + address - 0x8000] <- value
-        { memory with Vram = next }
+
+        { memory with
+            Cold = { memory.Cold with VramData = next } }
 
     /// Returns bus state with one object attribute memory byte replaced.
     let withOamByte index value memory =
-        let next = Array.copy memory.Oam
+        let next = Array.copy memory.Cold.OamData
         next[index] <- value
-        { memory with Oam = next }
+
+        { memory with
+            Cold = { memory.Cold with OamData = next } }
 
     let private vramBlocked memory =
         lcdEnabled memory && memory.Lcd.Mode = Lcd.Transfer
@@ -553,16 +587,19 @@ module Bus =
 
     module private IoRegisters =
         let lcdStatus memory (lcd: Lcd.State) =
-            let raw = memory.Io[0x41] &&& 0xF8uy
-            let coincidence = if lcd.Line = memory.Io[0x45] then 0x04uy else 0uy
+            let raw = memory.Cold.IoData[0x41] &&& 0xF8uy
+            let coincidence = if lcd.Line = memory.Cold.IoData[0x45] then 0x04uy else 0uy
 
             raw ||| coincidence ||| Lcd.modeBits lcd.Mode
 
-        let lcdStatusInterruptSignal (memory: Memory) (lcd: Lcd.State) =
-            let statRegister = memory.Io[0x41] &&& 0xF8uy
+        // STAT register value and interrupt signal in one pass; the bus
+        // needs both on every machine cycle.
+        let lcdStatusAndSignal (memory: Memory) (lcd: Lcd.State) =
+            let statRegister = memory.Cold.IoData[0x41] &&& 0xF8uy
+            let coincidence = lcd.Line = memory.Cold.IoData[0x45]
 
-            let coincidenceSelected =
-                statRegister &&& 0x40uy <> 0uy && lcd.Line = memory.Io[0x45]
+            let status =
+                statRegister ||| (if coincidence then 0x04uy else 0uy) ||| Lcd.modeBits lcd.Mode
 
             let modeSelected =
                 match lcd.Mode with
@@ -571,11 +608,15 @@ module Bus =
                 | Lcd.OamSearch -> statRegister &&& 0x20uy <> 0uy
                 | Lcd.Transfer -> false
 
-            coincidenceSelected || modeSelected
+            let signal = (statRegister &&& 0x40uy <> 0uy && coincidence) || modeSelected
+            struct (status, signal)
 
         let writeApu address value memory =
-            let wasApuPowered = memory.Io[0x26] &&& 0x80uy <> 0uy
-            let nextIo, apu = Apu.writeRegister (address - 0xFF00) value memory.Io memory.Apu
+            let wasApuPowered = memory.Cold.IoData[0x26] &&& 0x80uy <> 0uy
+
+            let nextIo, apu =
+                Apu.writeRegister (address - 0xFF00) value memory.Cold.IoData memory.Apu
+
             let isApuPowered = nextIo[0x26] &&& 0x80uy <> 0uy
             let dividerApuBitHigh = memory.Timer.Divider &&& 0x1000us <> 0us
 
@@ -585,13 +626,15 @@ module Bus =
                 else
                     apu
 
-            { memory with Io = nextIo; Apu = apu }
+            { memory with
+                Cold = { memory.Cold with IoData = nextIo }
+                Apu = apu }
 
     module private CgbMemory =
-        let isCgb memory = memory.Mode = Hardware.Cgb
+        let isCgb memory = memory.Cold.GameMode = Hardware.Cgb
 
         let selectedWramBank memory =
-            if isCgb memory then memory.WramBank else 1
+            if isCgb memory then memory.Cold.WramBankIndex else 1
 
         let wramOffset address memory =
             match address with
@@ -604,11 +647,11 @@ module Bus =
             let index = int (paletteRegister &&& 0x3Fuy)
             paletteRam[index]
 
+        // Palette RAM is mutated in place like the other bus byte arrays.
         let paletteWrite indexRegister value (paletteRam: byte[]) =
             let index = int (indexRegister &&& 0x3Fuy)
-            let next = Array.copy paletteRam
-            next[index] <- value
-            next
+            paletteRam[index] <- value
+            paletteRam
 
         let incrementPaletteIndex indexRegister =
             if indexRegister &&& 0x80uy = 0uy then
@@ -621,18 +664,20 @@ module Bus =
             let address = int address
 
             match address with
-            | value when value <= 0x7FFF -> CartridgeMemory.readByte (uint16 value) memory.Cartridge
+            | value when value <= 0x7FFF -> CartridgeMemory.readByte (uint16 value) memory.Cold.Cart
             | value when value >= 0x8000 && value <= 0x9FFF ->
-                memory.Vram[memory.VramBank * VramBankSize + value - 0x8000]
-            | value when value >= 0xA000 && value <= 0xBFFF -> CartridgeMemory.readByte (uint16 value) memory.Cartridge
-            | value when value >= 0xC000 && value <= 0xDFFF -> memory.Wram[CgbMemory.wramOffset value memory]
-            | value when value >= 0xE000 && value <= 0xFDFF -> memory.Wram[CgbMemory.wramOffset value memory]
+                memory.Cold.VramData[memory.Cold.VramBankIndex * VramBankSize + value - 0x8000]
+            | value when value >= 0xA000 && value <= 0xBFFF -> CartridgeMemory.readByte (uint16 value) memory.Cold.Cart
+            | value when value >= 0xC000 && value <= 0xDFFF -> memory.Cold.WramData[CgbMemory.wramOffset value memory]
+            | value when value >= 0xE000 && value <= 0xFDFF -> memory.Cold.WramData[CgbMemory.wramOffset value memory]
             | _ -> 0xFFuy
 
         let copyBlock source destination memory =
             for offset in 0..0x0F do
                 let value = readByte (source + uint16 offset) memory
-                memory.Vram[memory.VramBank * VramBankSize + int destination - 0x8000 + offset] <- value
+
+                memory.Cold.VramData[memory.Cold.VramBankIndex * VramBankSize + int destination - 0x8000 + offset] <-
+                    value
 
             memory
 
@@ -646,7 +691,7 @@ module Bus =
                 source <- source + 0x10us
                 destination <- 0x8000us + ((destination + 0x10us - 0x8000us) &&& 0x1FF0us)
 
-            current.Io[0x55] <- 0xFFuy
+            current.Cold.IoData[0x55] <- 0xFFuy
 
             { current with
                 HdmaSource = source
@@ -654,16 +699,16 @@ module Bus =
                 HdmaRemaining = 0
                 HdmaActive = false }
 
+    // Written as a direct match so the common no-boot-ROM read path does not
+    // allocate a closure for Option.bind on every bus read.
     let private tryReadBootRom address memory =
-        memory.BootRom
-        |> Option.bind (fun bootRom ->
-            if not bootRom.Enabled then
-                None
-            else
-                match bootRom.Kind with
-                | Dmg when address <= 0x00FF -> Some bootRom.Bytes[address]
-                | Cgb when address <= 0x00FF || (address >= 0x0200 && address <= 0x08FF) -> Some bootRom.Bytes[address]
-                | _ -> None)
+        match memory.Cold.Boot with
+        | Some bootRom when bootRom.Enabled ->
+            match bootRom.Kind with
+            | Dmg when address <= 0x00FF -> Some bootRom.Bytes[address]
+            | Cgb when address <= 0x00FF || (address >= 0x0200 && address <= 0x08FF) -> Some bootRom.Bytes[address]
+            | _ -> None
+        | _ -> None
 
     /// Reads one byte through the CPU-visible memory map.
     let readByte (address: uint16) memory =
@@ -676,50 +721,52 @@ module Bus =
         | Some value -> value
         | None ->
             match address with
-            | value when value <= 0x7FFF -> CartridgeMemory.readByte (uint16 value) memory.Cartridge
+            | value when value <= 0x7FFF -> CartridgeMemory.readByte (uint16 value) memory.Cold.Cart
             | value when value >= 0x8000 && value <= 0x9FFF ->
                 if vramBlocked memory then
                     unusableRead
                 else
-                    memory.Vram[memory.VramBank * VramBankSize + value - 0x8000]
-            | value when value >= 0xA000 && value <= 0xBFFF -> CartridgeMemory.readByte (uint16 value) memory.Cartridge
-            | value when value >= 0xC000 && value <= 0xDFFF -> memory.Wram[CgbMemory.wramOffset value memory]
-            | value when value >= 0xE000 && value <= 0xFDFF -> memory.Wram[CgbMemory.wramOffset value memory]
+                    memory.Cold.VramData[memory.Cold.VramBankIndex * VramBankSize + value - 0x8000]
+            | value when value >= 0xA000 && value <= 0xBFFF -> CartridgeMemory.readByte (uint16 value) memory.Cold.Cart
+            | value when value >= 0xC000 && value <= 0xDFFF -> memory.Cold.WramData[CgbMemory.wramOffset value memory]
+            | value when value >= 0xE000 && value <= 0xFDFF -> memory.Cold.WramData[CgbMemory.wramOffset value memory]
             | value when value >= 0xFE00 && value <= 0xFE9F ->
                 if oamBlocked memory then
                     unusableRead
                 else
-                    memory.Oam[value - 0xFE00]
+                    memory.Cold.OamData[value - 0xFE00]
             | value when value >= 0xFEA0 && value <= 0xFEFF -> unusableRead
-            | 0xFF00 -> Joypad.readP1 memory.Joypad
+            | 0xFF00 -> Joypad.readP1 memory.Cold.JoypadState
             | 0xFF04 -> Timer.div memory.Timer
-            | 0xFF0F -> 0xE0uy ||| (memory.Io[0x0F] &&& 0x1Fuy)
+            | 0xFF0F -> 0xE0uy ||| (memory.Cold.IoData[0x0F] &&& 0x1Fuy)
             | 0xFF41 -> IoRegisters.lcdStatus memory memory.Lcd
             | 0xFF44 -> memory.Lcd.Line
             | 0xFF4D when CgbMemory.isCgb memory ->
                 0x7Euy
-                ||| (if memory.DoubleSpeed then 0x80uy else 0uy)
-                ||| (if memory.SpeedSwitchPrepared then 0x01uy else 0uy)
-            | 0xFF4F when CgbMemory.isCgb memory -> 0xFEuy ||| byte memory.VramBank
+                ||| (if memory.Cold.IsDoubleSpeed then 0x80uy else 0uy)
+                ||| (if memory.Cold.SpeedSwitchArmed then 0x01uy else 0uy)
+            | 0xFF4F when CgbMemory.isCgb memory -> 0xFEuy ||| byte memory.Cold.VramBankIndex
             | 0xFF55 when CgbMemory.isCgb memory ->
                 if memory.HdmaActive then
                     byte (memory.HdmaRemaining - 1)
                 else
                     0xFFuy
-            | 0xFF69 when CgbMemory.isCgb memory -> CgbMemory.paletteRead memory.Io[0x68] memory.BgPaletteRam
-            | 0xFF6B when CgbMemory.isCgb memory -> CgbMemory.paletteRead memory.Io[0x6A] memory.ObjPaletteRam
-            | 0xFF6C when CgbMemory.isCgb memory -> 0xFEuy ||| (memory.Io[0x6C] &&& 0x01uy)
-            | 0xFF70 when CgbMemory.isCgb memory -> 0xF8uy ||| byte memory.WramBank
+            | 0xFF69 when CgbMemory.isCgb memory ->
+                CgbMemory.paletteRead memory.Cold.IoData[0x68] memory.Cold.BgPaletteData
+            | 0xFF6B when CgbMemory.isCgb memory ->
+                CgbMemory.paletteRead memory.Cold.IoData[0x6A] memory.Cold.ObjPaletteData
+            | 0xFF6C when CgbMemory.isCgb memory -> 0xFEuy ||| (memory.Cold.IoData[0x6C] &&& 0x01uy)
+            | 0xFF70 when CgbMemory.isCgb memory -> 0xF8uy ||| byte memory.Cold.WramBankIndex
             | 0xFF7D
             | 0xFF7E
             | 0xFF7F -> unusableRead
-            | value when value >= 0xFF00 && value <= 0xFF7F -> memory.Io[value - 0xFF00]
-            | value when value >= 0xFF80 && value <= 0xFFFE -> memory.Hram[value - 0xFF80]
+            | value when value >= 0xFF00 && value <= 0xFF7F -> memory.Cold.IoData[value - 0xFF00]
+            | value when value >= 0xFF80 && value <= 0xFFFE -> memory.Cold.HramData[value - 0xFF80]
             | 0xFFFF -> memory.InterruptEnable
             | _ -> unusableRead
 
     let private oamDmaActive memory =
-        memory.Io[OamDmaProgressIndex] <> 0xFFuy
+        memory.Cold.IoData[OamDmaProgressIndex] <> 0xFFuy
 
     /// Reads one byte through the CPU bus, including OAM DMA access restrictions.
     let internal cpuReadByte address memory =
@@ -738,137 +785,149 @@ module Bus =
         match address with
         | addr when addr <= 0x7FFF ->
             { memory with
-                Cartridge = CartridgeMemory.writeByte (uint16 addr) value memory.Cartridge }
+                Cold =
+                    { memory.Cold with
+                        Cart = CartridgeMemory.writeByte (uint16 addr) value memory.Cold.Cart } }
         | addr when addr >= 0x8000 && addr <= 0x9FFF ->
             if vramBlocked memory then
                 memory
             else
-                memory.Vram[memory.VramBank * VramBankSize + addr - 0x8000] <- value
+                memory.Cold.VramData[memory.Cold.VramBankIndex * VramBankSize + addr - 0x8000] <- value
                 memory
         | addr when addr >= 0xA000 && addr <= 0xBFFF ->
             { memory with
-                Cartridge = CartridgeMemory.writeByte (uint16 addr) value memory.Cartridge }
+                Cold =
+                    { memory.Cold with
+                        Cart = CartridgeMemory.writeByte (uint16 addr) value memory.Cold.Cart } }
         | addr when addr >= 0xC000 && addr <= 0xDFFF ->
-            memory.Wram[CgbMemory.wramOffset addr memory] <- value
+            memory.Cold.WramData[CgbMemory.wramOffset addr memory] <- value
             memory
         | addr when addr >= 0xE000 && addr <= 0xFDFF ->
-            memory.Wram[CgbMemory.wramOffset addr memory] <- value
+            memory.Cold.WramData[CgbMemory.wramOffset addr memory] <- value
             memory
         | addr when addr >= 0xFE00 && addr <= 0xFE9F ->
             if oamBlocked memory then
                 memory
             else
-                memory.Oam[addr - 0xFE00] <- value
+                memory.Cold.OamData[addr - 0xFE00] <- value
                 memory
         | addr when addr >= 0xFEA0 && addr <= 0xFEFF -> memory
         | 0xFF00 ->
             { memory with
-                Joypad = Joypad.writeP1 value memory.Joypad }
+                Cold =
+                    { memory.Cold with
+                        JoypadState = Joypad.writeP1 value memory.Cold.JoypadState } }
         | 0xFF04 ->
             let registers: Timer.Registers =
                 { Div = Timer.div memory.Timer
-                  Tima = memory.Io[0x05]
-                  Tma = memory.Io[0x06]
-                  Tac = memory.Io[0x07]
-                  InterruptFlags = memory.Io[0x0F] }
+                  Tima = memory.Cold.IoData[0x05]
+                  Tma = memory.Cold.IoData[0x06]
+                  Tac = memory.Cold.IoData[0x07]
+                  InterruptFlags = memory.Cold.IoData[0x0F] }
 
             let timerResult = Timer.resetDiv memory.Timer registers
-            let apu = Apu.resetDiv memory.Timer.Divider memory.Io memory.Apu
-            memory.Io[0x04] <- timerResult.Registers.Div
-            memory.Io[0x05] <- timerResult.Registers.Tima
-            memory.Io[0x0F] <- timerResult.Registers.InterruptFlags
-            memory.Io[0x26] <- Apu.statusRegister memory.Io apu
+            let apu = Apu.resetDiv memory.Timer.Divider memory.Cold.IoData memory.Apu
+            memory.Cold.IoData[0x04] <- timerResult.Registers.Div
+            memory.Cold.IoData[0x05] <- timerResult.Registers.Tima
+            memory.Cold.IoData[0x0F] <- timerResult.Registers.InterruptFlags
+            memory.Cold.IoData[0x26] <- Apu.statusRegister memory.Cold.IoData apu
 
             { memory with
                 Timer = timerResult.State
                 Apu = apu }
         | 0xFF05 ->
-            if memory.Io[TimerReloadMarkerIndex] <> 0uy then
+            if memory.Cold.IoData[TimerReloadMarkerIndex] <> 0uy then
                 memory
             else
                 let registers: Timer.Registers =
                     { Div = Timer.div memory.Timer
-                      Tima = memory.Io[0x05]
-                      Tma = memory.Io[0x06]
-                      Tac = memory.Io[0x07]
-                      InterruptFlags = memory.Io[0x0F] }
+                      Tima = memory.Cold.IoData[0x05]
+                      Tma = memory.Cold.IoData[0x06]
+                      Tac = memory.Cold.IoData[0x07]
+                      InterruptFlags = memory.Cold.IoData[0x0F] }
 
                 let result = Timer.writeTima value memory.Timer registers
-                memory.Io[0x05] <- result.Registers.Tima
+                memory.Cold.IoData[0x05] <- result.Registers.Tima
                 { memory with Timer = result.State }
         | 0xFF06 ->
-            memory.Io[0x06] <- value
+            memory.Cold.IoData[0x06] <- value
 
-            if memory.Io[TimerReloadMarkerIndex] <> 0uy then
-                memory.Io[0x05] <- value
+            if memory.Cold.IoData[TimerReloadMarkerIndex] <> 0uy then
+                memory.Cold.IoData[0x05] <- value
 
             memory
         | 0xFF07 ->
             let registers: Timer.Registers =
                 { Div = Timer.div memory.Timer
-                  Tima = memory.Io[0x05]
-                  Tma = memory.Io[0x06]
-                  Tac = memory.Io[0x07]
-                  InterruptFlags = memory.Io[0x0F] }
+                  Tima = memory.Cold.IoData[0x05]
+                  Tma = memory.Cold.IoData[0x06]
+                  Tac = memory.Cold.IoData[0x07]
+                  InterruptFlags = memory.Cold.IoData[0x0F] }
 
             let result = Timer.writeTac value memory.Timer registers
-            memory.Io[0x05] <- result.Registers.Tima
-            memory.Io[0x07] <- result.Registers.Tac
+            memory.Cold.IoData[0x05] <- result.Registers.Tima
+            memory.Cold.IoData[0x07] <- result.Registers.Tac
             { memory with Timer = result.State }
         | 0xFF0F ->
-            memory.Io[0x0F] <- value &&& 0x1Fuy
+            memory.Cold.IoData[0x0F] <- value &&& 0x1Fuy
             memory
         | 0xFF41 ->
-            memory.Io[0x41] <- value &&& 0xF8uy
+            memory.Cold.IoData[0x41] <- value &&& 0xF8uy
             memory
         | 0xFF44 ->
-            memory.Io[0x44] <- 0uy
+            memory.Cold.IoData[0x44] <- 0uy
 
             { memory with
                 Lcd = Lcd.resetLine memory.Lcd }
         | 0xFF4C when CgbMemory.isCgb memory && isBootRomEnabled memory ->
-            memory.Io[0x4C] <- value
+            memory.Cold.IoData[0x4C] <- value
             memory
         | 0xFF50 ->
             if value = 0uy then
                 memory
             else
-                memory.Io[0x50] <- value
+                memory.Cold.IoData[0x50] <- value
 
                 { memory with
-                    Mode =
-                        if
-                            CgbMemory.isCgb memory
-                            && isBootRomEnabled memory
-                            && memory.Io[0x4C] &&& 0x04uy <> 0uy
-                            && (CartridgeMemory.header memory.Cartridge).CgbSupport = Cartridge.DmgOnly
-                        then
-                            Hardware.CgbCompatibility
-                        else
-                            memory.Mode
-                    BootRom = memory.BootRom |> Option.map (fun bootRom -> { bootRom with Enabled = false }) }
+                    Cold =
+                        { memory.Cold with
+                            GameMode =
+                                if
+                                    CgbMemory.isCgb memory
+                                    && isBootRomEnabled memory
+                                    && memory.Cold.IoData[0x4C] &&& 0x04uy <> 0uy
+                                    && (CartridgeMemory.header memory.Cold.Cart).CgbSupport = Cartridge.DmgOnly
+                                then
+                                    Hardware.CgbCompatibility
+                                else
+                                    memory.Cold.GameMode
+                            Boot = memory.Cold.Boot |> Option.map (fun bootRom -> { bootRom with Enabled = false }) } }
         | 0xFF46 ->
-            memory.Io[0x46] <- value
-            memory.Io[OamDmaProgressIndex] <- 0xFDuy
+            memory.Cold.IoData[0x46] <- value
+            memory.Cold.IoData[OamDmaProgressIndex] <- 0xFDuy
             memory
         | 0xFF4D when CgbMemory.isCgb memory ->
-            memory.Io[0x4D] <- 0x7Euy ||| (value &&& 0x01uy)
+            memory.Cold.IoData[0x4D] <- 0x7Euy ||| (value &&& 0x01uy)
 
             { memory with
-                SpeedSwitchPrepared = value &&& 0x01uy <> 0uy }
+                Cold =
+                    { memory.Cold with
+                        SpeedSwitchArmed = value &&& 0x01uy <> 0uy } }
         | 0xFF4F when CgbMemory.isCgb memory ->
-            memory.Io[0x4F] <- 0xFEuy ||| (value &&& 0x01uy)
+            memory.Cold.IoData[0x4F] <- 0xFEuy ||| (value &&& 0x01uy)
 
             { memory with
-                VramBank = int (value &&& 0x01uy) }
+                Cold =
+                    { memory.Cold with
+                        VramBankIndex = int (value &&& 0x01uy) } }
         | 0xFF51 when CgbMemory.isCgb memory ->
-            memory.Io[0x51] <- value
+            memory.Cold.IoData[0x51] <- value
 
             { memory with
                 HdmaSource = (uint16 value <<< 8) ||| (memory.HdmaSource &&& 0x00F0us) }
         | 0xFF52 when CgbMemory.isCgb memory ->
             let source = (memory.HdmaSource &&& 0xFF00us) ||| (uint16 (value &&& 0xF0uy))
-            memory.Io[0x52] <- value &&& 0xF0uy
+            memory.Cold.IoData[0x52] <- value &&& 0xF0uy
             { memory with HdmaSource = source }
         | 0xFF53 when CgbMemory.isCgb memory ->
             let destination =
@@ -876,7 +935,7 @@ module Bus =
                 ||| ((uint16 (value &&& 0x1Fuy)) <<< 8)
                 ||| (memory.HdmaDestination &&& 0x00F0us)
 
-            memory.Io[0x53] <- value &&& 0x1Fuy
+            memory.Cold.IoData[0x53] <- value &&& 0x1Fuy
 
             { memory with
                 HdmaDestination = destination }
@@ -884,17 +943,17 @@ module Bus =
             let destination =
                 0x8000us ||| (memory.HdmaDestination &&& 0x1F00us) ||| uint16 (value &&& 0xF0uy)
 
-            memory.Io[0x54] <- value &&& 0xF0uy
+            memory.Cold.IoData[0x54] <- value &&& 0xF0uy
 
             { memory with
                 HdmaDestination = destination }
         | 0xFF55 when CgbMemory.isCgb memory ->
             if memory.HdmaActive && value &&& 0x80uy = 0uy then
-                memory.Io[0x55] <- byte (memory.HdmaRemaining - 1) ||| 0x80uy
+                memory.Cold.IoData[0x55] <- byte (memory.HdmaRemaining - 1) ||| 0x80uy
                 { memory with HdmaActive = false }
             else
                 let length = int (value &&& 0x7Fuy) + 1
-                memory.Io[0x55] <- value &&& 0x7Fuy
+                memory.Cold.IoData[0x55] <- value &&& 0x7Fuy
 
                 let next =
                     { memory with
@@ -903,40 +962,44 @@ module Bus =
 
                 if next.HdmaActive then next else Hdma.runGeneral next
         | 0xFF68 when CgbMemory.isCgb memory ->
-            memory.Io[0x68] <- value ||| 0x40uy
+            memory.Cold.IoData[0x68] <- value ||| 0x40uy
             memory
         | 0xFF69 when CgbMemory.isCgb memory ->
-            let paletteRam = CgbMemory.paletteWrite memory.Io[0x68] value memory.BgPaletteRam
-            memory.Io[0x68] <- CgbMemory.incrementPaletteIndex memory.Io[0x68]
+            CgbMemory.paletteWrite memory.Cold.IoData[0x68] value memory.Cold.BgPaletteData
+            |> ignore
 
-            { memory with
-                BgPaletteRam = paletteRam }
+            memory.Cold.IoData[0x68] <- CgbMemory.incrementPaletteIndex memory.Cold.IoData[0x68]
+            memory
         | 0xFF6A when CgbMemory.isCgb memory ->
-            memory.Io[0x6A] <- value ||| 0x40uy
+            memory.Cold.IoData[0x6A] <- value ||| 0x40uy
             memory
         | 0xFF6B when CgbMemory.isCgb memory ->
-            let paletteRam = CgbMemory.paletteWrite memory.Io[0x6A] value memory.ObjPaletteRam
-            memory.Io[0x6A] <- CgbMemory.incrementPaletteIndex memory.Io[0x6A]
+            CgbMemory.paletteWrite memory.Cold.IoData[0x6A] value memory.Cold.ObjPaletteData
+            |> ignore
 
-            { memory with
-                ObjPaletteRam = paletteRam }
+            memory.Cold.IoData[0x6A] <- CgbMemory.incrementPaletteIndex memory.Cold.IoData[0x6A]
+            memory
         | 0xFF6C when CgbMemory.isCgb memory ->
-            memory.Io[0x6C] <- 0xFEuy ||| (value &&& 0x01uy)
+            memory.Cold.IoData[0x6C] <- 0xFEuy ||| (value &&& 0x01uy)
             memory
         | 0xFF70 when CgbMemory.isCgb memory ->
             let bank = int (value &&& 0x07uy)
             let bank = if bank = 0 then 1 else bank
-            memory.Io[0x70] <- 0xF8uy ||| byte bank
-            { memory with WramBank = bank }
+            memory.Cold.IoData[0x70] <- 0xF8uy ||| byte bank
+
+            { memory with
+                Cold =
+                    { memory.Cold with
+                        WramBankIndex = bank } }
         | 0xFF7D
         | 0xFF7E
         | 0xFF7F -> memory
         | addr when addr >= 0xFF10 && addr <= 0xFF26 -> IoRegisters.writeApu addr value memory
         | addr when addr >= 0xFF00 && addr <= 0xFF7F ->
-            memory.Io[addr - 0xFF00] <- value
+            memory.Cold.IoData[addr - 0xFF00] <- value
             memory
         | addr when addr >= 0xFF80 && addr <= 0xFFFE ->
-            memory.Hram[addr - 0xFF80] <- value
+            memory.Cold.HramData[addr - 0xFF80] <- value
             memory
         | 0xFFFF -> { memory with InterruptEnable = value }
         | _ -> memory
@@ -953,8 +1016,8 @@ module Bus =
 
         if oamDmaActive memory then
             let transfers = max 1 (hardwareCycles / 4)
-            let sourceBase = uint16 memory.Io[0x46] <<< 8
-            let mutable progress = memory.Io[OamDmaProgressIndex]
+            let sourceBase = uint16 memory.Cold.IoData[0x46] <<< 8
+            let mutable progress = memory.Cold.IoData[OamDmaProgressIndex]
 
             for _ in 1..transfers do
                 if progress = 0xFDuy then
@@ -962,22 +1025,22 @@ module Bus =
                 elif progress = 0xFEuy then
                     progress <- 0uy
                 elif progress < byte OamSize then
-                    memory.Oam[int progress] <- readByte (sourceBase + uint16 progress) memory
+                    memory.Cold.OamData[int progress] <- readByte (sourceBase + uint16 progress) memory
                     progress <- progress + 1uy
 
-            memory.Io[OamDmaProgressIndex] <- if progress = byte OamSize then 0xFFuy else progress
+            memory.Cold.IoData[OamDmaProgressIndex] <- if progress = byte OamSize then 0xFFuy else progress
 
         let registers: Timer.Registers =
             { Div = Timer.div memory.Timer
-              Tima = memory.Io[0x05]
-              Tma = memory.Io[0x06]
-              Tac = memory.Io[0x07]
-              InterruptFlags = 0xE0uy ||| memory.Io[0x0F] }
+              Tima = memory.Cold.IoData[0x05]
+              Tma = memory.Cold.IoData[0x06]
+              Tac = memory.Cold.IoData[0x07]
+              InterruptFlags = 0xE0uy ||| memory.Cold.IoData[0x0F] }
 
         let struct (timerResult, timerReloaded) =
             Timer.tickWithReload cycles memory.Timer registers
 
-        memory.Io[TimerReloadMarkerIndex] <- if timerReloaded then 1uy else 0uy
+        memory.Cold.IoData[TimerReloadMarkerIndex] <- if timerReloaded then 1uy else 0uy
 
         let isLcdEnabled = lcdEnabled memory
 
@@ -993,22 +1056,19 @@ module Bus =
             else
                 timerResult.Registers.InterruptFlags
 
-        let statSignal =
-            if isLcdEnabled then
-                IoRegisters.lcdStatusInterruptSignal memory lcd
-            else
-                false
+        let struct (lcdStatus, statSignalRaw) = IoRegisters.lcdStatusAndSignal memory lcd
+        let statSignal = isLcdEnabled && statSignalRaw
 
         if statSignal && not memory.Lcd.StatSignal then
             interruptFlags <- Interrupt.request Interrupt.LcdStatBit interruptFlags
 
-        memory.Io[0x04] <- timerResult.Registers.Div
-        memory.Io[0x05] <- timerResult.Registers.Tima
-        memory.Io[0x06] <- timerResult.Registers.Tma
-        memory.Io[0x07] <- timerResult.Registers.Tac
-        memory.Io[0x0F] <- interruptFlags
-        memory.Io[0x41] <- IoRegisters.lcdStatus memory lcd
-        memory.Io[0x44] <- lcd.Line
+        memory.Cold.IoData[0x04] <- timerResult.Registers.Div
+        memory.Cold.IoData[0x05] <- timerResult.Registers.Tima
+        // TMA/TAC are inputs to the timer tick and unchanged by it, so they
+        // are not written back.
+        memory.Cold.IoData[0x0F] <- interruptFlags
+        memory.Cold.IoData[0x41] <- lcdStatus
+        memory.Cold.IoData[0x44] <- lcd.Line
 
         let previousLcdMode = memory.Lcd.Mode
         memory.Timer <- timerResult.State
@@ -1022,23 +1082,23 @@ module Bus =
             let destination =
                 0x8000us + ((memory.HdmaDestination + 0x10us - 0x8000us) &&& 0x1FF0us)
 
-            memory.Io[0x55] <- if remaining = 0 then 0xFFuy else byte (remaining - 1)
+            memory.Cold.IoData[0x55] <- if remaining = 0 then 0xFFuy else byte (remaining - 1)
             memory.HdmaSource <- source
             memory.HdmaDestination <- destination
             memory.HdmaRemaining <- remaining
             memory.HdmaActive <- remaining > 0
 
-        memory
+        hardwareCycles
 
     let internal beginCpuStep memory = { memory with Timer = memory.Timer }
 
     let internal tickCpuMachineCycle memory =
-        advanceCpuClockedDevices 4 memory |> ignore
+        let hardwareCycles = advanceCpuClockedDevices 4 memory
 
-        if memory.Io[0x26] &&& 0x80uy = 0uy then
+        if memory.Cold.IoData[0x26] &&& 0x80uy = 0uy then
             memory.PendingApuCycles <- 0
         else
-            memory.PendingApuCycles <- memory.PendingApuCycles + hardwareCyclesForCpuCycles 4 memory
+            memory.PendingApuCycles <- memory.PendingApuCycles + hardwareCycles
 
     /// Advances all bus-owned hardware by the specified CPU cycles.
     let tick cycles memory =
@@ -1053,21 +1113,28 @@ module Bus =
     let stop memory =
         synchronizeApu memory |> ignore
 
-        if CgbMemory.isCgb memory && memory.SpeedSwitchPrepared then
-            let nextDoubleSpeed = not memory.DoubleSpeed
-            memory.Io[0x4D] <- 0x7Euy ||| (if nextDoubleSpeed then 0x80uy else 0uy)
+        if CgbMemory.isCgb memory && memory.Cold.SpeedSwitchArmed then
+            let nextDoubleSpeed = not memory.Cold.IsDoubleSpeed
+            memory.Cold.IoData[0x4D] <- 0x7Euy ||| (if nextDoubleSpeed then 0x80uy else 0uy)
 
             { memory with
-                DoubleSpeed = nextDoubleSpeed
-                SpeedSwitchPrepared = false }
+                Cold =
+                    { memory.Cold with
+                        IsDoubleSpeed = nextDoubleSpeed
+                        SpeedSwitchArmed = false } }
         else
             memory
 
     /// Updates one joypad button and requests an interrupt on a new press.
     let setButton button pressed memory =
-        let wasPressed = Set.contains button memory.Joypad.Pressed
-        let joypad = Joypad.setButton button pressed memory.Joypad
-        let next = { memory with Joypad = joypad }
+        let wasPressed = Set.contains button memory.Cold.JoypadState.Pressed
+        let joypad = Joypad.setButton button pressed memory.Cold.JoypadState
+
+        let next =
+            { memory with
+                Cold =
+                    { memory.Cold with
+                        JoypadState = joypad } }
 
         if pressed && not wasPressed then
             let flags = readByte 0xFF0Fus next |> Interrupt.request Interrupt.JoypadBit

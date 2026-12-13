@@ -93,14 +93,17 @@ module Timer =
         else
             { State = state; Registers = registers }
 
-    let private tickCore cycles state registers =
+    let private tickCoreLoop cycles state registers =
         let mutable currentState = state
         let mutable currentRegisters = registers
         let mutable reloaded = false
 
         for _ in 1..cycles do
-            if currentState.ReloadDelay = Some 1 then
-                reloaded <- true
+            // Pattern match instead of `= Some 1`: constructing the option
+            // value for comparison allocated on every cycle.
+            match currentState.ReloadDelay with
+            | Some 1 -> reloaded <- true
+            | _ -> ()
 
             let struct (stateAfterReload, registersAfterReload) =
                 advanceReload currentState currentRegisters
@@ -127,6 +130,78 @@ module Timer =
                     { currentRegisters with
                         Div = div currentState } },
                 reloaded)
+
+    // Fast path for one machine cycle (cycles <= 4), which is how the bus
+    // advances the timer. The selected divider bit has a period of at least
+    // 16 cycles, so at most one falling edge can occur in the span, and a
+    // reload scheduled by an overflow in the span cannot complete within it.
+    // That makes the per-cycle loop collapsible into direct arithmetic while
+    // preserving the exact cycle at which TIMA increments, reloads, and the
+    // timer interrupt is requested. Longer spans keep the loop above.
+    let private tickCore cycles state registers =
+        let delayIsValid =
+            match state.ReloadDelay with
+            | None -> true
+            | Some delay -> delay >= 1
+
+        if cycles < 0 || cycles > 4 || not delayIsValid then
+            tickCoreLoop cycles state registers
+        else
+            let divider = int state.Divider
+            let tac = registers.Tac
+
+            // 0-based cycle offset of the falling edge, or -1 when the timer
+            // is disabled. The edge occurs when the divider increments past
+            // a value whose low (selectedBit + 1) bits are all set.
+            let edgeOffset =
+                if timerEnabled tac then
+                    let period = 1 <<< (selectedBit tac + 1)
+                    (period - 1 - (divider % period) + period) % period
+                else
+                    -1
+
+            let hasEdge = edgeOffset >= 0 && edgeOffset < cycles
+            let edgeCycle = edgeOffset + 1
+            let mutable tima = registers.Tima
+            let mutable interruptFlags = registers.InterruptFlags
+            let mutable reloadDelay = state.ReloadDelay
+            let mutable reloaded = false
+
+            match state.ReloadDelay with
+            | Some delay when delay <= cycles ->
+                reloaded <- true
+                tima <- registers.Tma
+                interruptFlags <- Interrupt.request Interrupt.TimerBit interruptFlags
+                reloadDelay <- None
+            | Some delay -> reloadDelay <- Some(delay - cycles)
+            | None -> ()
+
+            if hasEdge then
+                // An edge before the reload completes is suppressed; an edge
+                // in the same cycle the reload completes increments from TMA.
+                let suppressed =
+                    match state.ReloadDelay with
+                    | Some delay -> edgeCycle < delay
+                    | None -> false
+
+                if not suppressed then
+                    if tima = 0xFFuy then
+                        tima <- 0uy
+                        reloadDelay <- Some(4 - (cycles - edgeCycle))
+                    else
+                        tima <- tima + 1uy
+
+            let newDivider = uint16 (divider + cycles)
+
+            struct ({ State =
+                        { Divider = newDivider
+                          ReloadDelay = reloadDelay }
+                      Registers =
+                        { registers with
+                            Div = byte (newDivider >>> 8)
+                            Tima = tima
+                            InterruptFlags = interruptFlags } },
+                    reloaded)
 
     /// Advances the timer by the specified number of CPU cycles.
     let tick cycles state registers =
