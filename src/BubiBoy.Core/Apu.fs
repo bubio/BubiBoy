@@ -371,6 +371,29 @@ module Apu =
                 Wave = updateWaveFromRegisters false io[0x1A] io[0x1B] io[0x1C] io[0x1D] io[0x1E] state.Wave
                 Noise = updateNoiseFromRegisters false io[0x20] io[0x21] io[0x22] io[0x23] state.Noise }
 
+    // A single register write can only change its own channel: rebuilding the
+    // other three channels from unchanged registers is idempotent, so skip it.
+    // NR52 (power) still goes through the full applyRegisters path.
+    let private applyRegister index (io: byte[]) (state: State) : State =
+        if io[0x26] &&& 0x80uy = 0uy then
+            initial
+        elif index >= 0x10 && index <= 0x14 then
+            { state with
+                Pulse1 = updatePulseFromRegisters true false io[0x10] io[0x11] io[0x12] io[0x13] io[0x14] state.Pulse1 }
+        elif index >= 0x16 && index <= 0x19 then
+            { state with
+                Pulse2 = updatePulseFromRegisters false false 0uy io[0x16] io[0x17] io[0x18] io[0x19] state.Pulse2 }
+        elif index >= 0x1A && index <= 0x1E then
+            { state with
+                Wave = updateWaveFromRegisters false io[0x1A] io[0x1B] io[0x1C] io[0x1D] io[0x1E] state.Wave }
+        elif index >= 0x20 && index <= 0x23 then
+            { state with
+                Noise = updateNoiseFromRegisters false io[0x20] io[0x21] io[0x22] io[0x23] state.Noise }
+        elif index = 0x26 then
+            applyRegisters io state
+        else
+            state
+
     let private clearTriggerBit index value =
         match index with
         | 0x14
@@ -379,14 +402,14 @@ module Apu =
         | 0x23 -> value &&& 0x7Fuy
         | _ -> value
 
+    // The Io array is mutated in place like the other bus byte arrays;
+    // copying 128 bytes per APU register write was pure overhead.
     let private clearPoweredOffRegisters (io: byte[]) =
-        let nextIo = Array.copy io
-
         for index in 0x10..0x25 do
-            nextIo[index] <- 0uy
+            io[index] <- 0uy
 
-        nextIo[0x26] <- 0uy
-        nextIo
+        io[0x26] <- 0uy
+        io
 
     let private audioRegister index = index >= 0x10 && index <= 0x25
 
@@ -394,43 +417,48 @@ module Apu =
         if index = 0x26 && value &&& 0x80uy = 0uy then
             clearPoweredOffRegisters io, initial
         elif index <> 0x26 && audioRegister index && io[0x26] &&& 0x80uy = 0uy then
-            Array.copy io, state
+            io, state
         else
-            let nextIo = Array.copy io
+            let nextIo = io
             nextIo[index] <- clearTriggerBit index value
 
             let nextState =
                 match index with
                 | 0x11 ->
-                    applyRegisters
+                    applyRegister
+                        index
                         nextIo
                         { state with
                             Pulse1 =
                                 { state.Pulse1 with
                                     LengthCounter = 64 - int (value &&& 0x3Fuy) } }
                 | 0x16 ->
-                    applyRegisters
+                    applyRegister
+                        index
                         nextIo
                         { state with
                             Pulse2 =
                                 { state.Pulse2 with
                                     LengthCounter = 64 - int (value &&& 0x3Fuy) } }
                 | 0x1B ->
-                    applyRegisters
+                    applyRegister
+                        index
                         nextIo
                         { state with
                             Wave =
                                 { state.Wave with
                                     LengthCounter = 256 - int value } }
                 | 0x20 ->
-                    applyRegisters
+                    applyRegister
+                        index
                         nextIo
                         { state with
                             Noise =
                                 { state.Noise with
                                     LengthCounter = 64 - int (value &&& 0x3Fuy) } }
                 | 0x14 ->
-                    applyRegisters
+                    applyRegister
+                        index
                         nextIo
                         { state with
                             Pulse1 =
@@ -444,7 +472,8 @@ module Apu =
                                     value
                                     state.Pulse1 }
                 | 0x19 ->
-                    applyRegisters
+                    applyRegister
+                        index
                         nextIo
                         { state with
                             Pulse2 =
@@ -458,7 +487,8 @@ module Apu =
                                     value
                                     state.Pulse2 }
                 | 0x1E ->
-                    applyRegisters
+                    applyRegister
+                        index
                         nextIo
                         { state with
                             Wave =
@@ -471,7 +501,8 @@ module Apu =
                                     value
                                     state.Wave }
                 | 0x23 ->
-                    applyRegisters
+                    applyRegister
+                        index
                         nextIo
                         { state with
                             Noise =
@@ -482,7 +513,7 @@ module Apu =
                                     nextIo[0x22]
                                     value
                                     state.Noise }
-                | _ -> applyRegisters nextIo state
+                | _ -> applyRegister index nextIo state
 
             nextIo[0x26] <-
                 if nextIo[0x26] &&& 0x80uy = 0uy then
