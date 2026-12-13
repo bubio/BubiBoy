@@ -116,7 +116,7 @@ jobs:
         if: ${{ github.event_name == 'release' && !env.ACT }}
         shell: pwsh
         run: |
-          set -euo pipefail
+          $ErrorActionPreference = 'Stop'
 
           Compress-Archive -Path "artifacts/BubiBoy-${{ matrix.rid }}/*" -DestinationPath "BubiBoy-${{ matrix.rid }}.zip" -Force
 
